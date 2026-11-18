@@ -245,6 +245,7 @@ export class PropModels {
         this.all.set(p.id, b)
         changed = true
       }
+      if (b.group.visible !== p.visible) changed = true
       b.placement = p
       b.group.visible = p.visible
       if (b.steam) b.steam.group.visible = p.visible

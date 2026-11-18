@@ -2,7 +2,7 @@ import type { AvatarLook, AvatarState } from './avatar/types'
 import type { PlaceGrid, RosterMember, ServerMsg } from './protocol'
 import type { PropCatalog, PropView } from './props/types'
 import type { Insets } from './mapView'
-import type { DepthBlur, Quality } from './quality'
+import type { DepthBlur, QualityChoice } from './quality'
 import type { WeatherKind } from './weather/types'
 export type ResidentEntry = { locale: string; member: RosterMember }
 /** 居民在屏幕上的范围（CSS 像素）：脚底点的 x 与 y、头顶的 y、身体半宽 */
@@ -141,7 +141,7 @@ export interface GameMap {
   /** 设俯角，立即重画并记到本机 */
   setMapPitch?(degrees: number): void
   /** 画质：像素比与后期效果，只影响本机画面 */
-  setRenderQuality?(quality: Quality): void
+  setRenderQuality?(choice: QualityChoice): void
   /** 失焦模糊：离焦点远的地方糊多少，只影响本机画面 */
   setDepthBlur?(level: DepthBlur): void
   /** 画面想告诉玩家的一句话（比如画质「自动」跑不动、降了一档），外壳放进事件栏 */

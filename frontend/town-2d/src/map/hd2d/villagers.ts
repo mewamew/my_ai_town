@@ -223,7 +223,8 @@ export class Villagers {
   constructor(
     private scene: THREE.Scene,
     private tilt: Tilt,
-    private readonly prepare?: (material: THREE.Material) => void
+    private readonly prepare?: (material: THREE.Material) => void,
+    private readonly castShadows = true
   ) {
     scene.add(this.spot)
   }
@@ -846,6 +847,8 @@ export class Villagers {
     const map = pixelFilter(new THREE.DataTexture(data, RIG_W, RIG_H)) as THREE.DataTexture
     map.colorSpace = THREE.SRGBColorSpace
     const mesh = standee(map, { scale: VILLAGER_SCALE, frame: [RIG_W, RIG_H] })
+    // 安卓用随人物逐帧移动的接触阴影，走动时不用重画全镇的太阳阴影贴图。
+    mesh.castShadow = this.castShadows
     this.prepare?.(mesh.material as THREE.Material)
     const normals = new Uint8Array(RIG_W * RIG_H * 4)
     const normalMap = new THREE.DataTexture(normals, RIG_W, RIG_H)

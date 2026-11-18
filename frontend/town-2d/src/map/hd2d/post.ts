@@ -11,7 +11,7 @@ import type { LookParams } from '../themes/types'
  *  不用统一深度材质重画，否则透明边缘会变成矩形，人物也会和房屋遮挡不一致。
  *  独立目标在后续模糊期间保持只读，避免 composer 交换缓冲时覆盖深度或产生读写反馈。 */
 export class SceneDepthPass extends RenderPass {
-  captureDepth = true
+  private captureDepth = false
   /** 画场景之前先做的事（画倒影）、改尺寸时跟着改的东西（倒影图） */
   prepare?: (renderer: THREE.WebGLRenderer) => void
   onResize?: (width: number, height: number) => void
@@ -30,6 +30,12 @@ export class SceneDepthPass extends RenderPass {
 
   get depthTexture() {
     return this.target.depthTexture
+  }
+
+  setDepthCapture(enabled: boolean) {
+    if (this.captureDepth === enabled) return
+    this.captureDepth = enabled
+    if (!enabled) this.target.dispose()
   }
 
   override setSize(width: number, height: number) {

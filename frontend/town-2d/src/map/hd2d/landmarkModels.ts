@@ -68,5 +68,6 @@ export class LandmarkModels {
       f.body.position.y = Math.sin(t * 1.7) * BOB
       f.body.rotation.x = f.roll + Math.sin(t * 1.1 + 1) * SWAY
     }
+    return this.floating.length > 0
   }
 }

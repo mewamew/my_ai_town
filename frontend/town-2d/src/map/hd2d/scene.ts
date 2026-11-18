@@ -67,8 +67,7 @@ import { groundAo, groundOcclusion, wallAo, type Contact } from './ao'
 import { Grass, tuftsOf } from './grass'
 import { Trail } from './trail'
 import { Fauna, shallowsOf } from './fauna'
-import { GpuTimer, PerfOverlay } from './perf'
-import { qualityLabels, storedQuality } from 'town-shared/quality'
+import { FrameBudget, GpuTimer, PerfOverlay } from './perf'
 import { VolumetricPass } from './volumetric'
 import { pixelMaterial } from './pixelSampling'
 import { landmarkSprites, mapStandees, type PlacedModel } from './landmarks'
@@ -96,9 +95,12 @@ import type { MapTheme } from '../themes/types'
 import {
   effectiveQuality,
   pixelRatioCap,
+  qualityLabels,
   storedDepthBlur,
+  storedQuality,
   type DepthBlur,
   type Quality,
+  type QualityChoice,
 } from 'town-shared/quality'
 
 // 立体像素场景：垫在 SVG 下面，镜头跟着 SVG 的视口走。
@@ -125,6 +127,12 @@ const BEAT_MS = 30
 /** 玩家操控的人在走、镜头在动、有操作要马上画时的间隔：60Hz 屏上每帧都画，
  *  120Hz 屏上隔一帧画，最多每秒 60 帧；比 1000/60 少一点，免得刚好差一点点就跳过一帧 */
 const MOTION_MS = 1000 / 60 - 2
+const SUN_DISTANCE = 12000
+/** 太阳移动约半度才重画阴影；摇船和逐帧换图的影子每半秒跟一次 */
+const SHADOW_SUN_STEP_SQ = ((SUN_DISTANCE * Math.PI) / 360) ** 2
+const SHADOW_INTERVAL_MS = 100
+const AMBIENT_SHADOW_INTERVAL_MS = 500
+const LOWER_QUALITY = { ultra: 'high', high: 'mid', mid: 'low', low: null } as const
 /** 雾气浓度与镜头距离，按演示页换算：演示页一个单位是一个地图像素 */
 const FOG_DENSITY = 0.00042 / PIXEL
 const CAMERA_DISTANCE_PER_VIEW_HEIGHT = 2.17
@@ -310,6 +318,10 @@ export class HdScene {
   private readonly grade: ShaderPass
   private readonly finish: ShaderPass
   private readonly sun = new THREE.DirectionalLight('#fff4e0', 2.6)
+  private readonly cacheShadows = document.documentElement.dataset.shell === 'android'
+  private readonly shadowSun = new THREE.Vector3()
+  private shadowDirty = true
+  private lastShadow = -Infinity
   /** 天光：颜色和强度由 applyLight 按风格包和时间设置 */
   private readonly hemi = new THREE.HemisphereLight()
   private readonly houseGroups = new Map<string, THREE.Group>()
@@ -384,16 +396,14 @@ export class HdScene {
   private readonly beacons: [number, number, number][] = []
   /** 地面哪些像素是水：脚印落在水里是涟漪 */
   private readonly groundWet: { wet: Uint8Array; width: number; height: number }
-  /** GPU 计时（见 perf.ts）：开发版浮层、「自动」画质跑不动时降档 */
+  /** 只有开发版的耗时浮层会开 GPU 查询 */
   private readonly gpu: GpuTimer
   private overlay: PerfOverlay | null = null
   /** 此刻用的画质档 */
   private quality: Quality = 'high'
   /** 失焦模糊的档（见 DEPTH_BLUR） */
   private depthBlur = storedDepthBlur()
-  /** 「自动」画质从什么时候开始量、已经降过几档 */
-  private measureFrom = 0
-  private drops = 0
+  private frameBudget?: FrameBudget
   /** 画面想告诉玩家的一句话（降了画质），交给外壳放进事件栏 */
   onNotice?: (text: string) => void
   /** 夜里亮灯的程度：日落前后从 0 升到 1，各盏灯按自己的门槛亮起 */
@@ -464,10 +474,15 @@ export class HdScene {
   /** 场景的雾，颜色由 applyLight 跟着天色改 */
   private readonly fog: THREE.FogExp2
   private readonly motes: Motes
-  private readonly villagers = new Villagers(this.scene, this.tilt, (m) => {
-    this.lightmap.shade(m, 'standee')
-    for (const look of this.looks) look.shadeStanding(m, 'villager')
-  })
+  private readonly villagers = new Villagers(
+    this.scene,
+    this.tilt,
+    (m) => {
+      this.lightmap.shade(m, 'standee')
+      for (const look of this.looks) look.shadeStanding(m, 'villager')
+    },
+    !this.cacheShadows
+  )
   private readonly swayAt = (x: number, z: number) => this.weather.swayAt(x, z)
   /** 灯笼的光：和路灯同色，暗一些 */
   private get lanternColor() {
@@ -481,7 +496,10 @@ export class HdScene {
   private readonly props = new PropStandees(
     this.scene,
     this.tilt,
-    () => this.request(),
+    () => {
+      this.shadowDirty = true
+      this.request()
+    },
     (m) => {
       this.lightmap.shade(m, 'standee')
       for (const look of this.looks) look.shadeStanding(m, 'thing')
@@ -682,15 +700,33 @@ export class HdScene {
     this.finish = post.finish
     this.finish.uniforms.tLook.value = lookTexture(theme.light.look)
     this.gpu = new GpuTimer(this.renderer)
-    this.timePasses(import.meta.env.DEV && new URLSearchParams(location.search).has('hd-perf'))
-    this.measureFrom = performance.now()
+    const params = new URLSearchParams(location.search)
+    if (import.meta.env.DEV && params.has('hd-perf')) this.timePasses()
+    document.addEventListener(
+      'visibilitychange',
+      () => this.frameBudget?.reset(performance.now()),
+      {
+        signal: this.abort.signal,
+      }
+    )
+    this.renderer.domElement.addEventListener(
+      'webglcontextrestored',
+      () => {
+        this.sun.shadow.map?.dispose()
+        this.sun.shadow.map = null
+        this.lastShadow = -Infinity
+        this.shadowDirty = true
+        this.request()
+      },
+      { signal: this.abort.signal }
+    )
     const views = new MutationObserver(() => this.syncView())
     views.observe(svg, { attributes: true, attributeFilter: ['viewBox'] })
     const sizes = new ResizeObserver(() => this.resize())
     sizes.observe(container)
     this.observers.push(views, sizes)
     this.ticker = requestAnimationFrame(this.loop)
-    this.setQuality(effectiveQuality())
+    this.setQualityChoice(storedQuality())
     this.installPitchControls()
     this.applyTilt()
     this.resize()
@@ -784,6 +820,7 @@ export class HdScene {
   /** 太阳：阴影贴图盖住整个镇子，对准镇子中心 */
   private setupSun(atlas: Atlas) {
     this.sun.castShadow = true
+    this.sun.shadow.autoUpdate = !this.cacheShadows
     this.sun.shadow.mapSize.set(4096, 4096)
     const reach = Math.hypot(atlas.canvas.width, atlas.canvas.height) / 2 + 600
     Object.assign(this.sun.shadow.camera, {
@@ -798,6 +835,16 @@ export class HdScene {
     this.sun.shadow.normalBias = 3
     this.sun.target.position.set(this.center[0], 0, this.center[1])
     this.scene.add(this.hemi, this.sun, this.sun.target)
+  }
+
+  /** 安卓的太阳贴图覆盖全镇，平移、缩放镜头可以复用它。转角会重摆立牌，屋顶和道具也会改变投影。 */
+  private updateShadow(t: number, force: boolean) {
+    if (!this.cacheShadows || !this.shadowDirty) return
+    if (!force && t - this.lastShadow < SHADOW_INTERVAL_MS) return
+    this.sun.shadow.needsUpdate = true
+    this.shadowDirty = false
+    this.shadowSun.copy(this.sun.position)
+    this.lastShadow = t
   }
 
   /** 节拍：跟着屏幕刷新走。玩家操控的人在走、镜头在动、有操作要马上画时每帧都画（最多每秒 60 帧），
@@ -818,7 +865,10 @@ export class HdScene {
   private tick(t: number, fast = false) {
     const dt = Math.min(0.1, (t - this.lastTick) / 1000)
     this.lastTick = t
-    if (document.hidden || !this.container.clientWidth) return
+    if (document.hidden || !this.container.clientWidth) {
+      this.frameBudget?.reset(t)
+      return
+    }
     if (this.roomsMoving) this.stepRooms(t)
     let changed = fast || this.villagers.active() || this.villagers.pending()
     const weather = this.weather.step(dt, t / 1000, this.day)
@@ -827,7 +877,8 @@ export class HdScene {
     if (bolt && !this.bolt) this.villagers.startle()
     this.bolt = bolt
     if (weather.light) this.applyLight(false)
-    for (const look of this.looks) if (look.step?.(t / 1000)) changed = true
+    let animatedShadow = false
+    for (const look of this.looks) if (look.step?.(t / 1000)) animatedShadow = changed = true
     changed ||= weather.changed || this.ambient
     this.ambient = false
     if (!this.reduceMotion.matches) {
@@ -837,7 +888,8 @@ export class HdScene {
       this.motes.step(t)
       this.petals?.step(t)
       for (const s of this.sprays) s.step(t)
-      this.landmarkModels?.step(t / 1000)
+      animatedShadow =
+        !!this.landmarkModels?.step(t / 1000) || this.flipbooks.length > 0 || animatedShadow
       this.horizon.step(t / 1000)
       for (const b of this.beams) b.rotation.y -= dt * 0.9
       this.flare()
@@ -848,11 +900,21 @@ export class HdScene {
         for (const m of b.maps) m.offset.x = (Math.floor((t / 1000) * b.fps) % b.frames) / b.frames
       changed = true
     }
-    if (changed) this.draw(t)
+    if (this.cacheShadows) {
+      if (animatedShadow && t - this.lastShadow >= AMBIENT_SHADOW_INTERVAL_MS)
+        this.shadowDirty = true
+      changed ||= this.shadowDirty && t - this.lastShadow >= SHADOW_INTERVAL_MS
+    }
+    if (!changed) {
+      this.frameBudget?.reset(t)
+      return
+    }
+    this.draw(t)
+    if (this.frameBudget?.sample(t, fast)) this.lowerQuality()
   }
 
   /** 画一帧：立牌先摆到这一帧那一刻的位置，名字跟上；镜头按立牌挪好、读进立体镜头，再画 */
-  private draw(t: number) {
+  private draw(t: number, forceShadow = false) {
     this.lastDraw = t
     // 人的头发跟着风场摆，要求减少动画时呼吸、眨眼这些小动作也停
     this.villagers.setAir(this.weather.calm, this.swayAt)
@@ -865,6 +927,7 @@ export class HdScene {
     this.stepFocus(t)
     this.finish.uniforms.seed.value = (t * 0.37) % 100
     this.syncView()
+    this.updateShadow(t, forceShadow)
     this.dirty = false
     this.composer.render()
     this.drawn = true
@@ -880,13 +943,13 @@ export class HdScene {
     this.beforeDraw = undefined
     this.bokeh.enabled = false
     for (const p of this.tiltShift) p.enabled = false
-    this.draw(performance.now())
+    this.draw(performance.now(), true)
     const image = this.copy(width, height)
     this.bokeh.enabled = bokeh
     this.tiltShift.forEach((p, i) => (p.enabled = tilt[i]))
     this.beforeDraw = hook
     restore()
-    this.draw(performance.now())
+    this.draw(performance.now(), true)
     return image
   }
 
@@ -1002,6 +1065,7 @@ export class HdScene {
 
   private applyTilt() {
     const t = this.tilt
+    this.shadowDirty = true
     for (const place of this.upright) place(t)
     this.villagers.setTilt(t)
     this.props.setTilt(t)
@@ -1021,15 +1085,20 @@ export class HdScene {
     this.readView()
   }
 
-  /** 画质：低档直接画场景，不拷贝深度颜色目标，关掉泛光、景深、色差和颗粒；中档是两遍高斯的移轴模糊；
+  setQualityChoice(choice: QualityChoice) {
+    const auto = choice === 'auto' && !new URLSearchParams(location.search).has('replay')
+    this.frameBudget = auto ? new FrameBudget() : undefined
+    this.setQuality(effectiveQuality(choice))
+  }
+
+  /** 画质：低档直接画场景，关掉泛光、景深、色差和颗粒；中档是两遍高斯的移轴模糊；
    *  高档以上换成散景景深、打开体积光和雾 */
-  setQuality(quality: Quality) {
+  private setQuality(quality: Quality) {
     this.renderer.setPixelRatio(Math.min(devicePixelRatio, pixelRatioCap(quality)))
     this.composer.setPixelRatio(this.renderer.getPixelRatio())
     const low = quality === 'low',
       mid = quality === 'mid'
     this.bloom.enabled = !low
-    this.sceneDepth.captureDepth = !low
     // 倒影镜头和多重采样只在高档以上；中档海面只反射天色和日光路径。
     // 2 倍像素比的屏幕本身就够细，再开 4× 多重采样看不出差别、渲染目标却要多占几百兆，只在 1.5 倍以下开
     this.reflection.enabled = !low && !mid
@@ -1045,10 +1114,11 @@ export class HdScene {
     // 村民按像素法线分明暗、头发高光、金属闪点：高档以上
     villagerLight.uShape.value = low || mid ? 0 : 1
     this.quality = quality
-    this.enableBlurPasses()
     this.volumetric.enabled = !low && !mid
+    this.enableBlurPasses()
     this.finish.uniforms.grain.value = low ? 0 : mid ? 0.025 : 0.035
     this.finish.uniforms.aberration.value = low || mid ? 0 : 0.012
+    if (low) this.frameBudget = undefined
     this.resize()
     this.applyLight()
   }
@@ -1067,6 +1137,9 @@ export class HdScene {
     const on = this.depthBlur !== 'off'
     for (const p of this.tiltShift) p.enabled = on && this.quality === 'mid'
     this.bokeh.enabled = on && this.quality !== 'mid' && this.quality !== 'low'
+    this.sceneDepth.setDepthCapture(
+      this.volumetric.enabled || this.bokeh.enabled || this.tiltShift[0].enabled
+    )
   }
 
   /** 焦点跟着谁：选中的村民或玩家操控的人（null 回到画面中间）；talking 时清晰带收窄，像对话时的特写 */
@@ -1842,7 +1915,8 @@ export class HdScene {
       }
       this.weather.shade(material, { snow: 1, wet: 0.4, ...(s.plant ? { sway: true } : {}) })
       this.lightmap.shade(material, s.plant && s.canvas.height > 60 ? 'canopy' : 'standee')
-      if (s.plant && mesh.customDepthMaterial) this.weather.swayShadow(mesh.customDepthMaterial)
+      if (!this.cacheShadows && s.plant && mesh.customDepthMaterial)
+        this.weather.swayShadow(mesh.customDepthMaterial)
       this.standing(mesh)
       const sx = Math.round(s.x / PIXEL) * PIXEL,
         sy = Math.round(s.y / PIXEL) * PIXEL
@@ -2089,7 +2163,8 @@ export class HdScene {
         sway: true,
       })
       this.lightmap.shade(mesh.material as THREE.Material, 'standee')
-      if (mesh.customDepthMaterial) this.weather.swayShadow(mesh.customDepthMaterial)
+      if (!this.cacheShadows && mesh.customDepthMaterial)
+        this.weather.swayShadow(mesh.customDepthMaterial)
       this.standing(mesh)
       const sx = Math.round(x / PIXEL) * PIXEL,
         sy = Math.round(y / PIXEL) * PIXEL
@@ -2325,6 +2400,7 @@ export class HdScene {
     const badges = new Map<string, Badge>()
     for (const look of this.looks) look.badges?.().forEach((badge, id) => badges.set(id, badge))
     this.villagers.setBadges(badges)
+    this.shadowDirty = true
     this.ambient = true
   }
   private gameModeKey = ''
@@ -2449,6 +2525,7 @@ export class HdScene {
       },
       lift: (x, y) => this.props.lift(x, y),
       changed: () => {
+        this.shadowDirty = true
         this.lightmap.setSources([...this.lightSources, ...models.lights()])
         this.applyLight(false)
       },
@@ -2601,7 +2678,7 @@ export class HdScene {
         const [x, y] = this.inside(p.x, p.y, p.size / 2)
         return { ...p, x, y }
       })
-    this.props.sync(standees)
+    if (this.props.sync(standees)) this.shadowDirty = true
     this.request()
     return [
       ...standees.map((p) => ({
@@ -2641,6 +2718,7 @@ export class HdScene {
   /** 开合中的房子走到这一帧：室内的墙从开始掀到屋顶盖严一直立着，外壳全去掉了才藏起来，
    *  屋里的灯和窗光在溶解过半时换。走完盖回的告诉地图（刚要掀又盖回、还没动过的也算） */
   private stepRooms(t: number) {
+    this.shadowDirty = true
     const span = this.reduceMotion.matches ? 0 : DISSOLVE_MS
     const closed: string[] = []
     let moving = false
@@ -2688,7 +2766,12 @@ export class HdScene {
             0.3 + 0.2 * Math.cos(az)
           )
         : new THREE.Vector3(-0.35, 0.8, 0.55)
-    this.sun.position.copy(this.sun.target.position).addScaledVector(dir.normalize(), 12000)
+    this.sun.position.copy(this.sun.target.position).addScaledVector(dir.normalize(), SUN_DISTANCE)
+    if (
+      this.cacheShadows &&
+      this.sun.position.distanceToSquared(this.shadowSun) >= SHADOW_SUN_STEP_SQ
+    )
+      this.shadowDirty = true
     const L = this.theme.light
     const color = (hex: string) => new THREE.Color(hex)
     /** 一组颜色按此刻的时段混出来：夜 → 白天，再往蓝调、金色时刻靠 */
@@ -2841,86 +2924,56 @@ export class HdScene {
     })
   }
 
-  /** GPU 计时：开发版地址带 ?hd-perf 时按 pass 量、右上角显示；不然只在「自动」画质的测量期整帧量一次 */
-  private timePasses(perPass: boolean) {
+  /** 开发版 ?hd-perf：逐段计时，整帧的统计由各段相加。 */
+  private timePasses() {
     const gpu = this.gpu
-    if (!gpu.available) return
-    if (perPass) {
-      gpu.on = true
-      this.overlay = new PerfOverlay(this.container, gpu)
-      const names = new Map<object, string>([
-        [this.volumetric, '体积光'],
-        [this.bokeh, '散景'],
-        [this.bloom, '泛光'],
-        [this.grade, '调色'],
-        [this.finish, 'LUT 颗粒'],
-      ])
-      for (const p of this.tiltShift) names.set(p, '移轴')
-      for (const pass of this.composer.passes) {
-        if (pass === this.sceneDepth) continue
-        const label = names.get(pass) ?? '色调映射'
-        const render = pass.render.bind(pass) as (...args: unknown[]) => void
-        pass.render = ((...args: unknown[]) =>
-          gpu.time(label, () => render(...args))) as typeof pass.render
-      }
-      // 场景：倒影和踩踏图先各量各的，再量场景本身（计时查询不能嵌套）
-      const scene = this.sceneDepth
-      const render = scene.render.bind(scene) as (...args: unknown[]) => void
-      scene.render = ((...args: unknown[]) => {
-        const prepare = scene.prepare
-        prepare?.(args[0] as THREE.WebGLRenderer)
-        scene.prepare = undefined
-        try {
-          gpu.time('场景', () => render(...args))
-        } finally {
-          scene.prepare = prepare
-        }
-      }) as typeof scene.render
+    const overlay = (this.overlay = new PerfOverlay(this.container, gpu))
+    if (!gpu.available) {
+      overlay.update(Infinity)
+      return
     }
+    gpu.on = true
+    const names = new Map<object, string>([
+      [this.volumetric, '体积光'],
+      [this.bokeh, '散景'],
+      [this.bloom, '泛光'],
+      [this.grade, '调色'],
+      [this.finish, 'LUT 颗粒'],
+    ])
+    for (const p of this.tiltShift) names.set(p, '移轴')
+    for (const pass of this.composer.passes) {
+      if (pass === this.sceneDepth) continue
+      const label = names.get(pass) ?? '色调映射'
+      const render = pass.render.bind(pass) as (...args: unknown[]) => void
+      pass.render = ((...args: unknown[]) =>
+        gpu.time(label, () => render(...args))) as typeof pass.render
+    }
+    // 场景：倒影和踩踏图先各量各的，再量场景本身（计时查询不能嵌套）
+    const scene = this.sceneDepth
+    const draw = scene.render.bind(scene) as (...args: unknown[]) => void
+    scene.render = ((...args: unknown[]) => {
+      const prepare = scene.prepare
+      prepare?.(args[0] as THREE.WebGLRenderer)
+      scene.prepare = undefined
+      try {
+        gpu.time('场景', () => draw(...args))
+      } finally {
+        scene.prepare = prepare
+      }
+    }) as typeof scene.render
     const render = this.composer.render.bind(this.composer)
     this.composer.render = (deltaTime?: number) => {
-      const measuring = !perPass && this.measuring()
-      if (!perPass) gpu.on = measuring
-      if (measuring) gpu.begin('整帧')
       render(deltaTime)
-      if (measuring) gpu.end()
       gpu.endFrame()
-      this.overlay?.update(performance.now())
-      this.checkBudget()
+      overlay.update(performance.now())
     }
   }
 
-  /** 画质选「自动」时，开头半分钟量帧耗时（最多降两档） */
-  private measuring() {
-    return (
-      storedQuality() === 'auto' && this.drops < 2 && performance.now() - this.measureFrom < 30000
-    )
-  }
-
-  /** 「自动」画质跑不动：最近 45 帧的平均 GPU 耗时超过本档预算两成就降一档，在事件栏说一声 */
-  private checkBudget() {
-    if (!this.measuring()) return
-    const avg = this.gpu.average(45)
-    if (avg === undefined) return
-    // 高档以上按 60 帧算，中档按节拍的 30 帧算
-    const budget = { ultra: 16.7, high: 16.7, mid: 33, low: Infinity }[this.quality]
-    if (avg <= budget * 1.2) return
-    const next: Quality | null =
-      this.quality === 'ultra'
-        ? 'high'
-        : this.quality === 'high'
-          ? 'mid'
-          : this.quality === 'mid'
-            ? 'low'
-            : null
+  private lowerQuality() {
+    const next = LOWER_QUALITY[this.quality]
     if (!next) return
-    this.drops++
-    this.gpu.frames.length = 0
-    this.measureFrom = performance.now()
     this.setQuality(next)
-    this.onNotice?.(
-      `画面有点吃力（每帧约 ${avg.toFixed(0)} 毫秒），这次先把画质降到「${qualityLabels[next]}」；设定 · 显示里可以改`
-    )
+    this.onNotice?.(`画面持续掉帧，这次先把画质降到「${qualityLabels[next]}」；设定 · 显示里可以改`)
   }
 
   /** 天上和空气里的东西跟着时段走：日月星辰、彩虹、闪电、海面的日光路径，体积光的雾和光柱 */
@@ -3067,6 +3120,7 @@ export class HdScene {
   private resize() {
     const { clientWidth: w, clientHeight: h } = this.container
     if (!w || !h) return
+    this.frameBudget?.reset(performance.now())
     this.renderer.setSize(w, h)
     this.composer.setSize(w, h)
     const pr = this.renderer.getPixelRatio()

@@ -50,7 +50,7 @@ import { PROP_HALF, WalkRoutes } from './map/route'
 import { LEGACY_UNITS_PER_METRE, OUTDOOR_SPACE, roomRect } from './map/grid'
 import { village, type MapTheme } from './map/themes'
 import { el } from 'town-shared/svg'
-import type { DepthBlur, Quality } from 'town-shared/quality'
+import type { DepthBlur, QualityChoice } from 'town-shared/quality'
 import type { WeatherKind } from 'town-shared/weather/types'
 // 地图装配：静态图层、人物/气泡、镜头各自拥有状态；公共观察接口保持不变。
 
@@ -1610,8 +1610,8 @@ export class TownMap {
   /** 画面想告诉玩家的一句话（画质自动降档），外壳放进事件栏 */
   onRenderNotice: ((text: string) => void) | null = null
   /** 地图画质（设定 · 显示） */
-  setRenderQuality(quality: Quality) {
-    this.hd?.setQuality(quality)
+  setRenderQuality(choice: QualityChoice) {
+    this.hd?.setQualityChoice(choice)
   }
   /** 失焦模糊（设定 · 显示）；立体场景还没建好时，它建好后自己读存下的那一档 */
   setDepthBlur(level: DepthBlur) {

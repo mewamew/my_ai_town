@@ -182,7 +182,7 @@ export function createDisplayPage(map: GameMap | undefined, game: boolean): Sett
     (value) => {
       const choice = value as QualityChoice
       saveQuality(choice)
-      map?.setRenderQuality?.(effectiveQuality(choice))
+      map?.setRenderQuality?.(choice)
       syncQuality()
       syncBlur()
     }

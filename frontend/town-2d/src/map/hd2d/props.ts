@@ -59,6 +59,7 @@ export class PropStandees {
 
   sync(placements: PropPlacement[]) {
     const seen = new Set<string>()
+    let changed = false
     for (const p of placements) {
       seen.add(p.id)
       let s = this.all.get(p.id)
@@ -75,12 +76,20 @@ export class PropStandees {
         this.scene.add(mesh)
         s = { mesh, placement: p }
         this.all.set(p.id, s)
+        changed = true
       }
+      changed ||= s.placement.x !== p.x || s.placement.y !== p.y || s.mesh.visible !== p.visible
       s.placement = p
       s.mesh.visible = p.visible
       this.place(s)
     }
-    for (const id of [...this.all.keys()]) if (!seen.has(id)) this.remove(id)
+    for (const id of [...this.all.keys()]) {
+      if (!seen.has(id)) {
+        this.remove(id)
+        changed = true
+      }
+    }
+    return changed
   }
 
   setTilt(tilt: Tilt) {

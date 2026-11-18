@@ -1,9 +1,38 @@
 import type * as THREE from 'three'
 
-// GPU 计时：浏览器给 EXT_disjoint_timer_query_webgl2 时，按段记 GPU 时间。
-// 两个用处：开发版地址带 ?hd-perf 时右上角浮层显示每个 pass 的耗时；画质选「自动」时量开头一段的平均帧耗时，
-// 超过本档预算两成就降一档（只这一次打开有效，设定里仍是「自动」）。没有这个扩展的浏览器（Safari、
-// mac 版的 WKWebView）不量，也不降档。WebGL2 同一时刻只能有一个计时查询，所以各段不嵌套、依次量。
+/** 自动画质看实际绘制间隔。空闲约 30 帧，交互约 60 帧；切换节拍时的第一帧不参与统计。 */
+export class FrameBudget {
+  private previous = 0
+  private fast = false
+  private frames = 0
+  private late = 0
+  private warmUntil = 0
+
+  reset(now: number) {
+    this.previous = 0
+    this.frames = this.late = 0
+    // 给首次编译着色器、调整大小和切回前台留出时间
+    this.warmUntil = now + 1000
+  }
+
+  /** 一次卡顿最多算一帧；持续慢下来才降档。 */
+  sample(now: number, fast: boolean) {
+    if (now < this.warmUntil) return false
+    const elapsed = now - this.previous
+    const samePace = this.previous > 0 && fast === this.fast
+    this.previous = now
+    this.fast = fast
+    if (!samePace || elapsed <= 0) return false
+    const budget = 1000 / (fast ? 60 : 30)
+    if (elapsed > budget * 1.4) this.late++
+    if (++this.frames < 45) return false
+    const slow = this.late >= 18
+    this.frames = this.late = 0
+    return slow
+  }
+}
+
+// 开发版 ?hd-perf 按段记 GPU 时间。WebGL2 同一时刻只能有一个计时查询，所以各段依次量。
 
 interface TimerExt {
   TIME_ELAPSED_EXT: number
