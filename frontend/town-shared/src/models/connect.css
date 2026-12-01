@@ -236,3 +236,85 @@
   color: var(--text-3);
   font-size: 13px;
 }
+
+/* ---- 预设 / 自定义分档（进阶表单）---- */
+.mc-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 4px;
+  margin: 4px 0 14px;
+  background: var(--surface-sunken);
+  border: 1px solid var(--line);
+  border-radius: var(--r-s);
+}
+.mc-tab {
+  flex: 1;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: calc(var(--r-s) - 3px);
+  background: transparent;
+  color: var(--dim);
+  font: inherit;
+  font-size: 13.5px;
+  cursor: pointer;
+}
+.mc-tab.on {
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--elev-2);
+}
+.mc-pane[hidden] { display: none; }
+.mc-seg {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  background: var(--surface-sunken);
+  border: 1px solid var(--line);
+  border-radius: var(--r-s);
+}
+.mc-seg-btn {
+  padding: 6px 12px;
+  border: 0;
+  border-radius: calc(var(--r-s) - 3px);
+  background: transparent;
+  color: var(--dim);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+.mc-seg-btn.on {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+.mc-seg-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.mc-inline {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.mc-inline > input { flex: 1; min-width: 0; }
+.mc-link {
+  flex: none;
+  padding: 0 2px;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  font-size: 13px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.mc-link:hover { text-decoration: underline; }
+.mc-num { width: 104px; flex: none; margin-left: 8px; }
+.mc-secondary {
+  padding: 9px 16px;
+  border-radius: var(--r-s);
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+}
+.mc-secondary:disabled { opacity: 0.5; cursor: default; }

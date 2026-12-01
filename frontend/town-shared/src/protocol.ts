@@ -1147,6 +1147,10 @@ export interface ProviderConfig {
   base_url: string
   /** 这个服务记着的模型名；整表保存时要原样带回去，不带等于清掉 */
   model?: string
+  /** 推理强度：low / medium / high；不填交给服务端默认 */
+  reasoning_effort?: string
+  /** 单次回复输出上限；不填用内置 2048 */
+  max_output?: number
 }
 export type ClientMsg =
   | {
