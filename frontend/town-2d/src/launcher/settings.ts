@@ -73,6 +73,8 @@ function homeTransport(): ModelTransport & { load(): Promise<ModelConfig> } {
     },
     test: (provider, model, key) =>
       api('/models/test', { provider, model, ...(key ? { api_key: key } : {}) }),
+    list: (provider, key) =>
+      api('/models/list', { provider, ...(key ? { api_key: key } : {}) }),
     async save(command) {
       config = await api<ModelConfig>('/models', command)
     },

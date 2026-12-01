@@ -130,6 +130,10 @@ fn api(app: &App, req: &Request, rest: &str, get: bool) -> Result<Response, ApiE
             let app = crate::creation::load_app(&app.config)?;
             return ok(host::models::write(&app, &body(req)?)?);
         }
+        (false, "/models/list") => {
+            let app = crate::creation::load_app(&app.config)?;
+            return ok(host::models::list(&app, &body(req)?)?);
+        }
         (false, "/models/test") => {
             let app = crate::creation::load_app(&app.config)?;
             return ok(host::models::check(&app, &body(req)?)?);

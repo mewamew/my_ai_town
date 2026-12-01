@@ -177,7 +177,15 @@ export function modelCandidates(id: string, conf?: Pick<ProviderView, 'model'>):
 
 /** 服务端按整表保存：没改的服务原样写回去的那一行。记着的模型名要一起带上，不带就清掉了 */
 export function providerRow(p: ProviderView): ProviderConfig {
-  return { id: p.id, name: p.name, base_url: p.base_url, ...(p.model ? { model: p.model } : {}) }
+  const view = p as ProviderView & { reasoning_effort?: string; max_output?: number }
+  return {
+    id: p.id,
+    name: p.name,
+    base_url: p.base_url,
+    ...(p.model ? { model: p.model } : {}),
+    ...(view.reasoning_effort ? { reasoning_effort: view.reasoning_effort } : {}),
+    ...(view.max_output ? { max_output: view.max_output } : {}),
+  }
 }
 
 /** 内置模型：不用地址和密钥，只给村民过日子用，不写人设、不建镇 */

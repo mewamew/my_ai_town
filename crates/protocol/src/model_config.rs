@@ -28,6 +28,13 @@ pub struct ProviderConfigMsg {
     /// 没填过的为空；页面整表保存时原样带回来，只改别处时不会丢。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub model: String,
+    /// 推理强度：low / medium / high；空 = 交给服务端默认。
+    /// 字段名不用 max_tokens，避免撞上 config::contains_secret 的 "token" 关键字。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    /// 单次回复的输出上限；空 = 用内置 2048。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output: Option<u64>,
 }
 
 /// 密钥提交（仅客户端→服务端；空串 = 删除该服务商的密钥）
@@ -48,4 +55,9 @@ pub struct ProviderView {
     /// 这个服务记着的模型名（见 ProviderConfigMsg::model）；没填过为空串
     #[serde(default)]
     pub model: String,
+    /// 调用参数原样回显，页面整表保存时带回去
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output: Option<u64>,
 }

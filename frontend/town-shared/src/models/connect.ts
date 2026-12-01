@@ -25,6 +25,7 @@ export const QUICK = [
   'alibaba-bailian',
   'xiaomi-mimo',
   'volcengine-ark',
+  'custom',
 ]
 const FIRST = 4
 /** 申请密钥的地方：只给到平台首页，路径变了也打得开 */
@@ -55,6 +56,14 @@ export interface ModelTransport {
     providers: ProviderConfig[]
     keys: { provider: string; api_key: string }[]
   }): Promise<void>
+  /** 问服务商要可用模型名；没有这个能力时按钮不出现 */
+  list?(provider: ProviderConfig, key: string): Promise<ModelListResult>
+}
+
+export interface ModelListResult {
+  ok: boolean
+  models?: string[]
+  message?: string
 }
 
 /** 这个服务现在能用：填过密钥，或者是不用密钥的本机服务 */
@@ -81,6 +90,19 @@ export function keyPlaceholder(preset: ProviderPreset) {
 
 /** 「还没有密钥？」：按所选的服务写怎么申请、钱从哪里扣、大概花多少。连接弹层和开局向导共用 */
 export function keyHelp(preset: ProviderPreset): HTMLElement[] {
+  if (preset.id === 'custom') {
+    const list = el('ol')
+    list.append(
+      el('li', '接口地址填中转站给的 Base URL，到 /v1 为止，不要带 /chat/completions'),
+      el('li', '模型名照中转站文档抄，比如 gpt-4o-mini、claude-sonnet-4 这类'),
+      el('li', '密钥就是中转站发给你的那一串，通常以 sk- 开头；费用从中转站余额里扣')
+    )
+    return [
+      el('b', '用中转站的话这样填'),
+      list,
+      el('p', '地址、模型名、密钥只保存在这台设备上，服务器不保存。'),
+    ]
+  }
   const steps = el('ol')
   const price = priceOf({ provider: preset.id, model: preset.defaultModel })
   steps.append(
@@ -128,25 +150,114 @@ export function connectModel(
     key.setAttribute('autocapitalize', 'off')
     const keyName = el('span')
     const field = el('label', '', 'mc-field')
-    field.append(keyName, key)
+    // 自定义 / 中转站：地址与模型名要手填，其余服务用预置的
+    const baseInput = el('input', '', 'mc-key')
+    baseInput.type = 'text'
+    baseInput.autocomplete = 'off'
+    baseInput.spellcheck = false
+    baseInput.placeholder = 'https://你的中转站/v1'
+    const baseField = el('label', '', 'mc-field')
+    baseField.append(el('span', '接口地址'), baseInput)
+    const modelInput = el('input', '', 'mc-key')
+    modelInput.type = 'text'
+    modelInput.autocomplete = 'off'
+    modelInput.spellcheck = false
+    modelInput.placeholder = '模型名，例：gpt-4o-mini'
+    const modelField = el('label', '', 'mc-field')
+    modelField.append(el('span', '模型名'), modelInput)
+    // ---- 自定义服务商：照截图做的进阶表单（新手只用左边那页）----
+    const seg = (labels: string[]) => {
+      const wrap = el('div', '', 'mc-seg')
+      const buttons = labels.map((text, i) => {
+        const b = button(text, () => {}, 'mc-seg-btn' + (i === 0 ? ' on' : ''))
+        wrap.append(b)
+        return b
+      })
+      return { wrap, buttons }
+    }
+    const protocol = seg(['OpenAI 兼容', 'OAuth 授权'])
+    protocol.buttons[1].disabled = true
+    protocol.buttons[1].title = '暂只支持 OpenAI 兼容接口'
+    const protocolField = el('label', '', 'mc-field')
+    protocolField.append(el('span', '服务模式'), protocol.wrap)
+    const effort = seg(['自动', '低', '中', '高'])
+    const EFFORTS = ['', 'low', 'medium', 'high'] as const
+    let effortIndex = 0
+    const effortField = el('label', '', 'mc-field')
+    effortField.append(el('span', '推理强度'), effort.wrap)
+    const maxSeg = seg(['动态调整', '固定值'])
+    const maxInput = el('input', '', 'mc-key mc-num')
+    maxInput.type = 'number'
+    maxInput.min = '256'
+    maxInput.max = '32768'
+    maxInput.step = '256'
+    maxInput.placeholder = '2048'
+    maxInput.hidden = true
+    const maxField = el('label', '', 'mc-field')
+    maxField.append(el('span', '最大输出'), maxSeg.wrap, maxInput)
+    let maxMode: 'auto' | 'fixed' = 'auto'
+    const markSeg = (group: { buttons: HTMLElement[] }, i: number) =>
+      group.buttons.forEach((b, k) => b.classList.toggle('on', k === i))
+    protocol.buttons.forEach((b, i) => (b.onclick = () => markSeg(protocol, i)))
+    effort.buttons.forEach((b, i) => {
+      b.onclick = () => {
+        effortIndex = i
+        markSeg(effort, i)
+      }
+    })
+    maxSeg.buttons.forEach((b, i) => {
+      b.onclick = () => {
+        maxMode = i === 0 ? 'auto' : 'fixed'
+        markSeg(maxSeg, i)
+        maxInput.hidden = maxMode === 'auto'
+      }
+    })
+    const listBtn = button('获取可用模型', () => void pullModels(), 'mc-link')
+    const modelRow = el('div', '', 'mc-inline')
+    modelRow.append(modelInput, listBtn)
+    const keyRow = el('div', '', 'mc-inline')
+    keyRow.append(key)
+    const keyField = el('label', '', 'mc-field')
+    keyField.append(keyName, keyRow)
+    const tabs = el('div', '', 'mc-tabs')
+    const tabPreset = button('预设服务商', () => switchMode('preset'), 'mc-tab on')
+    const tabCustom = button('自定义服务商', () => switchMode('custom'), 'mc-tab')
+    tabs.append(tabPreset, tabCustom)
+    let mode: 'preset' | 'custom' = o.provider === 'custom' ? 'custom' : 'preset'
+    function switchMode(next: 'preset' | 'custom') {
+      mode = next
+      state = 'idle'
+      message = ''
+      render()
+    }
     const status = el('p', '', 'mc-status')
     status.setAttribute('role', 'status')
     const help = el('div', '', 'mc-help')
     const dismiss = button(o.dismiss, () => finish('skipped'))
     const confirm = button(o.confirm, () => void connect(), 'primary')
+    const testBtn = button('测试连接', () => void doTest(), 'mc-secondary')
+    testBtn.hidden = true
+    const datalist = el('datalist')
+    datalist.id = 'mc-model-names'
     const foot = el('div', '', 'mc-foot')
-    foot.append(dismiss, confirm)
+    foot.append(testBtn, dismiss, confirm)
     const heading = el('h2', o.title)
     heading.tabIndex = -1
     // 打开时的焦点：电脑上直接落在密钥框；触屏上落在标题，键盘一弹起来就盖住半个弹层
     if (isTouch()) heading.autofocus = true
+    else if (o.provider === 'custom' || preset.id === 'custom') baseInput.autofocus = true
     else key.autofocus = true
+    const presetPane = el('div', '', 'mc-pane')
+    presetPane.append(grid, keyField)
+    const customPane = el('div', '', 'mc-pane')
+    customPane.append(protocolField, baseField, keyField, modelRow, effortField, maxField)
     body.append(
       el('div', '', 'mc-grip'),
       heading,
       el('p', o.text, 'mc-text'),
-      grid,
-      field,
+      tabs,
+      presetPane,
+      customPane,
       status,
       help,
       foot
@@ -154,7 +265,82 @@ export function connectModel(
     dialog.append(body)
 
     const configured = () => t.config()?.providers.find((p) => p.id === preset.id)
+
+    /** 点「获取可用模型」：问服务商要模型名，填进 datalist 让输入框可下拉选 */
+    async function pullModels() {
+      const base = baseInput.value.trim().replace(/\/+$/, '')
+      if (!base) {
+        state = 'error'
+        message = '先填接口地址'
+        render()
+        baseInput.focus()
+        return
+      }
+      if (!t.list) return
+      state = 'testing'
+      message = ''
+      render()
+      try {
+        const result = await t.list(
+          { id: 'custom', name: preset.name, base_url: base },
+          key.value.trim()
+        )
+        if (!result.ok || !result.models?.length) throw Error(result.message || '没拿到模型名')
+        datalist.replaceChildren(...result.models.map((m) => new Option(m, m)))
+        modelInput.setAttribute('list', datalist.id)
+        if (!modelInput.value) modelInput.value = result.models[0]
+        state = 'idle'
+        message = `拿到 ${result.models.length} 个模型，可下拉选`
+        dialog.append(datalist)
+      } catch (error) {
+        state = 'error'
+        message = errorText(error)
+      }
+      render()
+    }
+
+    /** 「测试连接」只试不存 */
+    async function doTest() {
+      const base = baseInput.value.trim().replace(/\/+$/, '')
+      const name = modelInput.value.trim()
+      if (!base) {
+        state = 'error'
+        message = '先填接口地址'
+        render()
+        baseInput.focus()
+        return
+      }
+      if (!name) {
+        state = 'error'
+        message = '先填模型名，或点「获取可用模型」'
+        render()
+        modelInput.focus()
+        return
+      }
+      state = 'testing'
+      message = ''
+      render()
+      try {
+        const result = await t.test(
+          { id: 'custom', name: preset.name, base_url: base },
+          name,
+          key.value.trim()
+        )
+        if (!result.ok) throw Error(result.message || '连接失败')
+        state = 'idle'
+        message = `连通，${result.latency_ms}ms · ${result.message || '可用'}`
+      } catch (error) {
+        state = 'error'
+        message = errorText(error)
+      }
+      render()
+    }
     function render() {
+      tabPreset.classList.toggle('on', mode === 'preset')
+      tabCustom.classList.toggle('on', mode === 'custom')
+      presetPane.hidden = mode !== 'preset'
+      customPane.hidden = mode !== 'custom'
+      help.hidden = mode !== 'preset'
       const shown = more ? presets : presets.slice(0, FIRST)
       grid.replaceChildren(
         ...shown.map((p) => {
@@ -189,19 +375,42 @@ export function connectModel(
           )
         )
       }
-      const saved = configured()?.key_mask
-      keyName.textContent = `${preset.name} 的密钥`
+      const isCustom = mode === 'custom'
+      if (isCustom) preset = presets.find((p) => p.id === 'custom') ?? preset
+      const conf = t.config()?.providers.find((p) => p.id === (isCustom ? 'custom' : preset.id))
+      if (isCustom && !baseInput.value) baseInput.value = conf?.base_url ?? ''
+      if (isCustom && !modelInput.value) modelInput.value = conf?.model ?? ''
+      if (isCustom && conf) {
+        const saved = (conf as unknown as { reasoning_effort?: string; max_output?: number })
+        const at = EFFORTS.indexOf((saved.reasoning_effort ?? '') as (typeof EFFORTS)[number])
+        if (at >= 0 && at !== effortIndex) {
+          effortIndex = at
+          markSeg(effort, at)
+        }
+        if (saved.max_output && maxMode === 'auto' && !maxInput.value) {
+          maxInput.value = String(saved.max_output)
+        }
+      }
+      const saved = conf?.key_mask
+      keyName.textContent = isCustom ? 'API 密钥' : `${preset.name} 的密钥`
       key.placeholder = saved ? `已保存 ${saved}，留空就用它` : keyPlaceholder(preset)
-      help.replaceChildren(...keyHelp(preset))
+      help.replaceChildren(...(isCustom ? keyHelp(preset) : keyHelp(preset)))
+      listBtn.hidden = !t.list
       status.replaceChildren(
         state === 'testing'
           ? el('span', '正在连接…', 'ui-status busy')
           : state === 'error'
             ? el('span', message, 'ui-status danger')
-            : ''
+            : message
+              ? el('span', message, 'ui-status')
+              : ''
       )
-      confirm.disabled = dismiss.disabled = state === 'testing'
-      confirm.textContent = state === 'testing' ? '正在连接…' : o.confirm
+      testBtn.hidden = mode !== 'custom'
+      confirm.textContent = mode === 'custom' ? '保存配置' : o.confirm
+      confirm.disabled = dismiss.disabled = testBtn.disabled = state === 'testing'
+      testBtn.textContent = state === 'testing' ? '正在测试…' : '测试连接'
+      confirm.textContent =
+        state === 'testing' ? '正在连接…' : mode === 'custom' ? '保存配置' : o.confirm
     }
 
     // 先测通再存：服务、密钥一起写进配置；还没有建镇用的模型时顺便用它
@@ -216,13 +425,33 @@ export function connectModel(
         key.focus()
         return
       }
+      const isCustom = preset.id === 'custom'
+      const typedBase = baseInput.value.trim().replace(/\/+$/, '')
+      const typedModel = modelInput.value.trim()
+      if (isCustom && !typedBase) {
+        state = 'error'
+        message = '先填接口地址'
+        render()
+        baseInput.focus()
+        return
+      }
+      if (isCustom && !typedModel) {
+        state = 'error'
+        message = '先填模型名'
+        render()
+        modelInput.focus()
+        return
+      }
+      const typedMax = Number(maxInput.value)
       const provider: ProviderConfig = {
         id: preset.id,
         name: existing?.name ?? preset.name,
-        base_url: existing?.base_url || preset.baseUrl,
-        ...(existing?.model ? { model: existing.model } : {}),
+        base_url: isCustom ? typedBase : existing?.base_url || preset.baseUrl,
+        ...(isCustom ? { model: typedModel } : existing?.model ? { model: existing.model } : {}),
+        ...(isCustom && EFFORTS[effortIndex] ? { reasoning_effort: EFFORTS[effortIndex] } : {}),
+        ...(isCustom && maxMode === 'fixed' && typedMax > 0 ? { max_output: typedMax } : {}),
       }
-      const model = providerModel(preset.id, existing, config?.active)
+      const model = isCustom ? typedModel : providerModel(preset.id, existing, config?.active)
       state = 'testing'
       render()
       try {

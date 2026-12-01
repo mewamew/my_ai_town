@@ -22,6 +22,8 @@ pub fn views(
         base_url: String::new(),
         key_mask: String::new(),
         model: String::new(),
+        reasoning_effort: None,
+        max_output: None,
     });
     // 早先的安卓测试包把一条地址固定的 builtin 写进过配置：一律以应用自带的为准
     file.providers
@@ -36,6 +38,8 @@ pub fn views(
                 .map(|k| config::mask(k))
                 .unwrap_or_default(),
             model: p.model.clone(),
+            reasoning_effort: p.reasoning_effort.clone(),
+            max_output: p.max_output,
         })
         .chain(builtin)
         .collect()
@@ -144,6 +148,31 @@ struct TestRequest {
     model: String,
     #[serde(default)]
     api_key: Option<String>,
+}
+
+/// GET {base_url}/models 拿可用模型名，给「获取可用模型」按钮用。
+pub fn list(app: &Application, body: &Value) -> Result<Value, HostError> {
+    #[derive(Deserialize)]
+    struct ListRequest {
+        provider: ProviderConfigMsg,
+        #[serde(default)]
+        api_key: Option<String>,
+    }
+    let request: ListRequest = parse(body)?;
+    let saved = config::load_credentials(&app.credentials_path)?;
+    let target = llm::LlmTarget {
+        provider: request.provider.id.clone(),
+        model: String::new(),
+        base_url: request.provider.base_url.clone(),
+        api_key: request
+            .api_key
+            .filter(|key| !key.is_empty())
+            .or_else(|| saved.get(&request.provider.id).cloned()),
+    };
+    match llm::list_models(&target) {
+        Ok(models) => Ok(json!({ "ok": true, "models": models })),
+        Err(error) => Ok(json!({ "ok": false, "message": error.to_string() })),
+    }
 }
 
 fn parse<T: serde::de::DeserializeOwned>(body: &Value) -> Result<T, HostError> {
