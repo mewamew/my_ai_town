@@ -52,6 +52,8 @@ let error = ''
 let speed = 0
 let sample: { at: number; done: number } | null = null
 let timer = 0
+let reading = 0
+let actionId = 0
 const listeners = new Set<() => void>()
 const finishers = new Set<(first: boolean) => void>()
 
@@ -106,7 +108,7 @@ function accept(next: BuiltinStatus) {
   const d = next.download
   if (d?.state === 'running') {
     const now = Date.now()
-    if (sample && d.done > sample.done) {
+    if (sample && d.done > sample.done && now > sample.at) {
       const current = ((d.done - sample.done) / (now - sample.at)) * 1000
       speed = speed ? speed * 0.7 + current * 0.3 : current
     }
@@ -122,33 +124,42 @@ function accept(next: BuiltinStatus) {
       : `已更新到${afterVerb(next.installed)}`
     for (const finish of finishers) finish(first)
   }
+  schedule()
+  emit()
+}
+
+function schedule() {
   clearTimeout(timer)
+  const d = status?.download
   if (d && ['running', 'verifying', 'error-net'].includes(d.state))
     timer = window.setTimeout(() => void refreshBuiltin(), 1000)
+  // 等 Wi-Fi 的断点也带着 resume，优先看网络，否则只会一遍遍查到「已暂停」。
+  else if (waitWifi) timer = window.setTimeout(() => void watchWifi(), 10000)
   // 心跳一时没跟上也会显示成被打断：再看几次，下载线程其实还在的话很快就接上了
   else if (d?.resume) timer = window.setTimeout(() => void refreshBuiltin(), 3000)
-  else if (waitWifi) timer = window.setTimeout(() => void watchWifi(), 10000)
-  emit()
 }
 
 /** 等 Wi-Fi 时隔一会儿看一眼，连上了就开始下 */
 async function watchWifi() {
   if (!waitWifi) return
-  if (metered()) {
-    timer = window.setTimeout(() => void watchWifi(), 10000)
-    return
-  }
-  setWifi(false)
-  await act('download')
+  if (metered()) return schedule()
+  await downloadBuiltinNow()
 }
 
 /** quiet：后台自己做的（打开游戏时看清单），出错不提，下次再试 */
 async function act(action: string, extra: Record<string, unknown> = {}, quiet = false) {
+  const id = ++actionId
   error = ''
   try {
-    accept(await call({ action, ...extra }))
+    const next = await call({ action, ...extra })
+    if (id !== actionId) return
+    // 暂停等操作已经生效，不能再用先前发出的进度查询覆盖它。
+    reading++
+    accept(next)
   } catch (e) {
+    if (id !== actionId) return
     if (!quiet) error = e instanceof Error ? e.message : String(e)
+    schedule()
     emit()
   }
 }
@@ -173,10 +184,13 @@ export function onBuiltinInstalled(listener: (first: boolean) => void) {
 }
 
 export async function refreshBuiltin() {
+  const id = ++reading
   try {
-    accept(await call())
+    const next = await call()
+    if (id === reading) accept(next)
   } catch {
-    // 管理服务太旧没有这个接口，或者一时连不上：当没有内置模型
+    // 没有这个接口就不再查，已有下载时一次断线不能停掉进度刷新。
+    if (id === reading && status) schedule()
   }
   return status
 }
@@ -207,8 +221,9 @@ export async function checkBuiltin() {
 async function updateInBackground() {
   if (metered()) {
     setWifi(true)
-    if (status) accept(status)
-  } else await act('download')
+    schedule()
+    emit()
+  } else await downloadBuiltinNow()
 }
 
 /** 玩家点下载、更新、继续、重试。手机用流量时先问一句 */
@@ -216,7 +231,8 @@ export async function downloadBuiltin() {
   note = ''
   if (metered() && !(await askCellular())) {
     setWifi(true)
-    accept(status ?? (await call()))
+    schedule()
+    emit()
     return
   }
   setWifi(false)
@@ -246,11 +262,7 @@ export async function autoUpdateBuiltin() {
   const s = await refreshBuiltin()
   if (!s?.supported) return
   const d = s.download
-  if (d?.state === 'paused' && d.resume) {
-    if (metered()) setWifi(true)
-    else await act('download')
-    return
-  }
+  if (d?.state === 'paused' && d.resume) return updateInBackground()
   if (waitWifi) return void watchWifi()
   if (d) return
   const due = !s.checked_at || Date.now() - s.checked_at > CHECK_EVERY

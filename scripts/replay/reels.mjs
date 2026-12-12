@@ -45,11 +45,16 @@ export function loadReel(town, reel) {
   const header = JSON.parse(fs.readFileSync(path.join(dir, 'header.json'), 'utf8'))
   if (!FORMATS.includes(header.format))
     throw Error(`录像格式 ${header.format} 读不了（只认 ${FORMATS.join('、')}）`)
-  const segments = segmentFiles(fs.readdirSync(dir)).map((name) => {
+  const files = segmentFiles(fs.readdirSync(dir), header.segments)
+  const segments = files.flatMap((name, index) => {
     const raw = fs.readFileSync(path.join(dir, name))
-    const text = (name.endsWith('.gz') ? zlib.gunzipSync(raw) : raw).toString('utf8')
-    const first = text.slice(0, text.indexOf('\n'))
-    return { name, text, start: first ? JSON.parse(first).t : 0 }
+    const text = (name.endsWith('.gz') ? zlib.gunzipSync(raw) : raw).toString('utf8').trimStart()
+    // 刚换段就中断时可能只有半行，不能让它以 0 毫秒的起点盖过上一段。
+    const first = parseSegment(
+      text.slice(0, text.indexOf('\n') + 1 || text.length),
+      index === files.length - 1
+    )[0]
+    return first ? [{ name, text, start: first.t }] : []
   })
   return { id, dir, header, segments }
 }
@@ -73,7 +78,8 @@ export function segmentsFor(reel, from, to) {
 /** 一卷里按先后的消息 {t, msg}（名册是完整的） */
 export function* reelMessages(reel) {
   const state = createRosterState()
-  for (const segment of reel.segments) yield* messages(parseSegment(segment.text), state)
+  for (const [index, segment] of reel.segments.entries())
+    yield* messages(parseSegment(segment.text, index === reel.segments.length - 1), state)
 }
 
 /** 小镇时钟「D2 05:42」→ 分钟 */

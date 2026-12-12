@@ -264,10 +264,8 @@ impl Storage {
     /// 它的摘要是存档身份。一句话建的小镇，简介写玩家当时那句话。
     pub fn labels(&self, id: &str, document: &Value) -> (String, String, Value) {
         let builtin = builtin_map(id);
-        let source = match builtin {
-            Some(map) => read_json(&self.app.join(map)).unwrap_or_else(|_| document.clone()),
-            None => document.clone(),
-        };
+        let shipped = builtin.and_then(|map| read_json(&self.app.join(map)).ok());
+        let source = shipped.as_ref().unwrap_or(document);
         let text = |key: &str| source[key].as_str().unwrap_or_default().to_owned();
         let creation = if builtin.is_some() {
             Value::Null

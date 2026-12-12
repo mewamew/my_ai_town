@@ -211,7 +211,8 @@ impl Recorder {
             }
             return fs::remove_dir_all(&dir).map_err(|e| io_error(&dir, e));
         }
-        let flushed = self.out.flush().map_err(|e| self.io(e));
+        // 缓冲写失败时保留未收尾的原文，下次开镇才能按最后一条完整记录恢复。
+        self.out.flush().map_err(|e| self.io(e))?;
         self.header.ended_at = Some(now_ms());
         let header = self.write_header();
         let last = self.header.segments - 1;
@@ -226,7 +227,7 @@ impl Recorder {
         for handle in packing {
             let _ = handle.join();
         }
-        flushed.and(header)
+        header
     }
 
     fn keyframe_line(&mut self, t: u128, now: Duration, roster: &Value) -> Result<(), HostError> {
@@ -364,7 +365,7 @@ pub fn list(town_dir: &Path, live: Option<ReelView>) -> Vec<ReelView> {
         .filter(|entry| entry.file_name() != MAPS_DIR && entry.path().is_dir())
         .filter_map(|entry| {
             let dir = entry.path();
-            let header: Header = serde_json::from_slice(&fs::read(dir.join(HEADER)).ok()?).ok()?;
+            let header = read_header(&dir)?;
             if live_id.as_deref() == Some(header.id.as_str()) {
                 return None;
             }
@@ -379,21 +380,21 @@ pub fn list(town_dir: &Path, live: Option<ReelView>) -> Vec<ReelView> {
 /// 上次世界进程没来得及收尾就没了（崩溃、被强行结束、断电、手机上在后台被系统杀掉）的几卷：
 /// 打开世界、开新的一卷之前补上收尾。存档锁保证同一个小镇同时只有一个世界进程，这时还没写结束时刻的
 /// 都是上次留下的。从录下的行里找回时间范围，结束时刻按最后一行算；没压的段截掉没写完的最后一行再压好。
-/// 读不出的段当作到那里为止，有多少算多少；补不上的那一卷原样留着，下次打开再补。
+/// 只有末尾的半行能舍弃。段内损坏或压缩文件不完整时保留原文件，下次打开再补。
 pub fn seal_unfinished(town_dir: &Path) {
     let root = town_dir.join(RECORDINGS_DIR);
+    if !is_directory(&root) {
+        return;
+    }
     for entry in fs::read_dir(&root).into_iter().flatten().flatten() {
         let dir = entry.path();
-        if entry.file_name() == MAPS_DIR || !dir.is_dir() {
+        if entry.file_name() == MAPS_DIR || !is_directory(&dir) {
             continue;
         }
-        let Some(mut header) = fs::read(dir.join(HEADER))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Header>(&bytes).ok())
-        else {
+        let Some(mut header) = read_header(&dir) else {
             continue;
         };
-        if header.ended_at.is_some() {
+        if header.ended_at.is_some() || !(1..=FORMAT).contains(&header.format) {
             continue;
         }
         match seal(&dir, &mut header) {
@@ -403,21 +404,34 @@ pub fn seal_unfinished(town_dir: &Path) {
     }
 }
 
+fn is_directory(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|m| m.is_dir())
+}
+
 /// 补一卷的收尾：逐段读完，没压的段只留完整的行再压；最后写说明。中途又断了，下次照样从头补。
 fn seal(dir: &Path, header: &mut Header) -> Result<(), HostError> {
     let mut indices = BTreeSet::new();
-    for entry in fs::read_dir(dir).map_err(|e| io_error(dir, e))?.flatten() {
+    for entry in fs::read_dir(dir).map_err(|e| io_error(dir, e))? {
+        let entry = entry.map_err(|e| io_error(dir, e))?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.ends_with(".gz.tmp") {
-            // 压到一半的临时文件：原文还在，重新压
-            let _ = fs::remove_file(entry.path());
-        } else if let Some(index) = name
+        if let Some(index) = name
             .strip_suffix(".jsonl.gz")
             .or_else(|| name.strip_suffix(".jsonl"))
             .and_then(|stem| stem.parse::<u32>().ok())
         {
+            if entry.path() != segment_path(dir, index, name.ends_with(".gz")) {
+                continue;
+            }
+            if !entry.file_type().map_err(|e| io_error(dir, e))?.is_file() || index == u32::MAX {
+                return Err(HostError::Runtime(format!("录像段无效：{name}")));
+            }
             indices.insert(index);
         }
+    }
+    // 换段时先创建文件再更新说明，所以文件可以多一段，但不能缺号或少于已登记的段数。
+    let count = indices.last().map_or(0, |last| last + 1);
+    if count == 0 || count < header.segments || indices.len() != count as usize {
+        return Err(HostError::Runtime("录像缺段，保留原文件".into()));
     }
     // 压缩会改文件时刻，先记下最后写入的时刻：一行都读不到时按它算结束
     let written = last_write(dir);
@@ -426,31 +440,41 @@ fn seal(dir: &Path, header: &mut Header) -> Result<(), HostError> {
     let current = header.segments.saturating_sub(1);
     let mut span = Span::default();
     for &index in &indices {
+        let last = index + 1 == count;
         let packed = segment_path(dir, index, true);
         let plain = segment_path(dir, index, false);
         if packed.is_file() {
-            // 压好、改完名还没来得及删原文
-            if plain.is_file() {
-                let _ = fs::remove_file(&plain);
-            }
-            if known && index < current {
+            if known && index < current && !plain.exists() {
                 continue;
             }
             let mut text = Vec::new();
-            // 读不完的压缩段：读出多少算多少
             let source = File::open(&packed).map_err(|e| io_error(&packed, e))?;
-            let _ = io::Read::read_to_end(&mut flate2::read::GzDecoder::new(source), &mut text);
-            span.read(&text);
+            io::Read::read_to_end(&mut flate2::read::GzDecoder::new(source), &mut text)
+                .map_err(|e| io_error(&packed, e))?;
+            span.read(&text, &packed, last)?;
+            // 压好、改完名还没来得及删原文。只有完整行逐字节一致才可清理。
+            if plain.is_file() {
+                let original = fs::read(&plain).map_err(|e| io_error(&plain, e))?;
+                if Span::default().read(&original, &plain, last)? != text {
+                    return Err(HostError::Runtime(format!(
+                        "第 {index} 段录像的原文与压缩段不一致"
+                    )));
+                }
+                fs::remove_file(&plain).map_err(|e| io_error(&plain, e))?;
+            }
         } else {
             let text = fs::read(&plain).map_err(|e| io_error(&plain, e))?;
-            let whole = span.read(&text);
-            compress_from(whole.as_slice(), &packed)
+            let whole = span.read(&text, &plain, last)?;
+            compress_from(whole, &packed)
                 .and_then(|()| fs::remove_file(&plain))
                 .map_err(|e| io_error(&packed, e))?;
         }
     }
     header.ended_at = Some(match span.last_t {
-        Some(t) => header.started_at + t,
+        Some(t) => header
+            .started_at
+            .checked_add(t)
+            .ok_or_else(|| HostError::Runtime("录像结束时刻超出范围".into()))?,
         None => written.unwrap_or(header.started_at),
     });
     if let Some((clock, minutes)) = span.first.filter(|_| !known) {
@@ -461,7 +485,7 @@ fn seal(dir: &Path, header: &mut Header) -> Result<(), HostError> {
         header.to_clock = clock;
         header.to_minutes = minutes;
     }
-    header.segments = indices.last().map_or(header.segments, |last| last + 1);
+    header.segments = count;
     let bytes = serde_json::to_vec_pretty(&header)
         .map_err(|e| HostError::Runtime(format!("录像说明编码失败：{e}")))?;
     crate::persistence::atomic_write(&dir.join(HEADER), &bytes)
@@ -476,19 +500,25 @@ struct Span {
 }
 
 impl Span {
-    /// 读一段的原文，返回其中完整的行（每行带换行）。到第一行读不出的为止：进程意外退出时
-    /// 最后一行可能没写完，和读的一方（scripts/replay/reel.mjs）一样丢掉它和之后的。
-    fn read(&mut self, text: &[u8]) -> Vec<u8> {
-        let mut whole = Vec::with_capacity(text.len());
-        for line in text.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
-            let Ok(value) = serde_json::from_slice::<Value>(line) else {
-                break;
-            };
-            whole.extend_from_slice(line);
-            whole.push(b'\n');
-            if let Some(t) = value["t"].as_u64() {
-                self.last_t = Some(t);
+    /// 已经写了换行符的坏行不能当成崩溃时的半行，否则会连后续的完整内容一起删掉。
+    fn read<'a>(&mut self, text: &'a [u8], path: &Path, last: bool) -> Result<&'a [u8], HostError> {
+        for (i, line) in text.split_inclusive(|b| *b == b'\n').enumerate() {
+            if line == b"\n" {
+                continue;
             }
+            let damaged =
+                || HostError::Runtime(format!("录像 {} 第 {} 行损坏", path.display(), i + 1));
+            let value = match serde_json::from_slice::<Value>(line) {
+                Ok(value) => value,
+                Err(e) if last && !line.ends_with(b"\n") && e.is_eof() => {
+                    return Ok(&text[..text.len() - line.len()])
+                }
+                Err(_) => return Err(damaged()),
+            };
+            if !["m", "k", "d"].iter().any(|key| value[*key].is_object()) {
+                return Err(damaged());
+            }
+            self.last_t = Some(value["t"].as_u64().ok_or_else(damaged)?);
             // 时钟在完整名册（k）里，或在名册变化里变了的顶层字段（d.s）里
             let roster = if value["k"].is_object() {
                 &value["k"]
@@ -501,39 +531,47 @@ impl Span {
                 self.last = Some(at);
             }
         }
-        whole
+        Ok(text)
     }
 }
 
-/// 删掉录完的一卷，再清掉没有哪一卷还用着的地图。编号只认得 `unused_id` 起的那种名字。
+/// 删掉录完的一卷，只清理它自己的地图。任何其他卷读不出时无法排除共用，先保留地图。
 pub fn delete(town_dir: &Path, id: &str) -> Result<(), HostError> {
     let valid = !id.is_empty()
         && id != MAPS_DIR
         && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
     let root = town_dir.join(RECORDINGS_DIR);
     let dir = root.join(id);
-    if !valid || !dir.join(HEADER).is_file() {
+    if !valid || !is_directory(&root) || !is_directory(&dir) || !dir.join(HEADER).is_file() {
         return Err(HostError::Rejected(format!("没有这一卷录像：{id}")));
     }
+    let deleted = read_header(&dir);
     fs::remove_dir_all(&dir).map_err(|e| io_error(&dir, e))?;
-    let used: BTreeSet<String> = fs::read_dir(&root)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| fs::read(entry.path().join(HEADER)).ok())
-        .filter_map(|bytes| serde_json::from_slice::<Header>(&bytes).ok())
-        .map(|header| format!("{}.json.gz", header.map_hash))
-        .collect();
-    for entry in fs::read_dir(root.join(MAPS_DIR))
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
-        if !used.contains(&entry.file_name().to_string_lossy().to_string()) {
-            let _ = fs::remove_file(entry.path());
+    let Some(hash) = deleted.map(|header| header.map_hash) else {
+        return Ok(());
+    };
+    let maps = root.join(MAPS_DIR);
+    if !is_directory(&maps) || hash.is_empty() || !hash.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Ok(());
+    }
+    let Ok(entries) = fs::read_dir(&root) else {
+        return Ok(());
+    };
+    for entry in entries {
+        let Ok(entry) = entry else { return Ok(()) };
+        if entry.file_name() == MAPS_DIR || entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        if read_header(&entry.path()).is_none_or(|other| other.map_hash == hash) {
+            return Ok(());
         }
     }
+    let _ = fs::remove_file(maps.join(format!("{hash}.json.gz")));
     Ok(())
+}
+
+fn read_header(dir: &Path) -> Option<Header> {
+    serde_json::from_slice(&fs::read(dir.join(HEADER)).ok()?).ok()
 }
 
 /// 名册的变化；跟上一份一样时为空。写法见文件开头。
@@ -757,7 +795,11 @@ fn compress(plain: &Path, packed: &Path) -> io::Result<()> {
 /// 压成 `packed`：先写临时文件再改名，压到一半断了不会留下坏的压缩段
 fn compress_from(mut source: impl io::Read, packed: &Path) -> io::Result<()> {
     let temporary = packed.with_extension("gz.tmp");
-    let mut encoder = GzEncoder::new(File::create(&temporary)?, Compression::default());
+    // 仅替换这一段上次未写完的临时文件，不扫描或清理其他文件。
+    if temporary.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        fs::remove_file(&temporary)?;
+    }
+    let mut encoder = GzEncoder::new(File::create_new(&temporary)?, Compression::default());
     io::copy(&mut source, &mut encoder)?;
     encoder.finish()?.sync_all()?;
     fs::rename(&temporary, packed)
@@ -774,13 +816,7 @@ fn keep_map(root: &Path, hash: &str, map: &Path) -> Result<(), HostError> {
         return Ok(());
     }
     fs::create_dir_all(&dir).map_err(|e| io_error(&dir, e))?;
-    let temporary = dir.join(format!("{hash}.json.gz.tmp"));
-    let written = File::open(map).and_then(|mut source| {
-        let mut encoder = GzEncoder::new(File::create(&temporary)?, Compression::default());
-        io::copy(&mut source, &mut encoder)?;
-        encoder.finish()?.sync_all()?;
-        fs::rename(&temporary, &path)
-    });
+    let written = File::open(map).and_then(|source| compress_from(source, &path));
     written.map_err(|e| io_error(&path, e))
 }
 

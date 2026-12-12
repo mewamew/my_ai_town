@@ -77,7 +77,8 @@ impl Options {
             app: path("--app")?,
             web: path("--web")?,
             host_bin: path("--host-bin")?,
-            port: number("--port", 0)? as u16,
+            port: u16::try_from(number("--port", 0)?)
+                .map_err(|_| "--port 必须在 0 到 65535 之间")?,
             ready_file: values
                 .get("--ready-file")
                 .map(|p| std::path::absolute(p).unwrap_or_else(|_| PathBuf::from(p))),
@@ -100,8 +101,6 @@ pub struct App {
     drafts: creation::Drafts,
     /// 内置模型的下载线程
     downloads: builtin::Downloads,
-    /// 被挤掉的小镇 → 挤掉它的小镇：另一个页面进了别的小镇时，这个页面断线后不自动抢回来
-    displaced: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
     /// 打开小镇一个接一个地办，见 opening()
     opening: Mutex<()>,
 }
@@ -113,37 +112,26 @@ impl App {
 
     /// 要进的小镇没在运行、而同时运行的小镇已经跑满：先保存并关掉最久没人进过的，腾出位置。
     /// 手机上只跑一个小镇，进另一个就等于换过去，不用玩家自己去关。
-    fn make_room(&self, id: &str) -> Result<(), ApiError> {
+    fn make_room(&self, id: &str, automatic: bool) -> Result<(), ApiError> {
         while !self.hosts.is_running(id) && self.hosts.full() {
             let Some(oldest) = self.hosts.least_recent(id) else {
                 break;
             };
             let _serial = self.town_lock(&oldest);
-            self.hosts.close(&oldest)?;
-            self.displaced
-                .lock()
-                .unwrap()
-                .insert(oldest.clone(), id.to_owned());
-        }
-        self.displaced.lock().unwrap().remove(id);
-        Ok(())
-    }
-
-    /// 页面断线后自动重开（automatic）：这个小镇是被另一个页面进的小镇挤掉的、那个还开着，
-    /// 就不抢回来，告诉页面原因；不然两个页面会来回互相挤。在 opening() 里查，
-    /// 挤掉它的那次打开要是还没办完，会先等它办完。
-    fn refuse_displaced(&self, id: &str, automatic: bool) -> Result<(), ApiError> {
-        let by = self.displaced.lock().unwrap().get(id).cloned();
-        match by {
-            Some(by) if automatic && self.hosts.is_running(&by) => {
-                let name = self.storage.name(&by);
-                Err(ApiError::new(
-                    409,
-                    format!("另一个页面打开了「{name}」，同一时间只能运行一个小镇"),
-                ))
+            if !self.hosts.is_running(&oldest) {
+                continue;
             }
-            _ => Ok(()),
+            // A → B → C 后，A 断线重连时 B 已经不在。只许手动进镇腾位置。
+            if automatic {
+                let name = self.storage.name(&oldest);
+                return Err(ApiError::new(
+                    409,
+                    format!("另一个页面打开了「{name}」，已达到同时运行的小镇上限"),
+                ));
+            }
+            self.hosts.close(&oldest)?;
         }
+        Ok(())
     }
 
     /// 打开小镇一个接一个地办，查名额、腾位置、启动世界连成一步，办完（成功或失败）才轮到下一个。
@@ -195,26 +183,49 @@ pub fn token() -> String {
 
 /// 一个数据目录只允许一个管理服务；上一个进程已退出时接管它留下的锁。锁里记着进程号和用的是哪份应用数据
 /// （电脑上是仓库目录）：Windows 本地启动器据此认出 5174 上的服务用的是不是这份源码和这个数据目录。
-fn acquire_lock(root: &std::path::Path, app: &std::path::Path) -> Result<PathBuf, ApiError> {
+struct ManagerLock {
+    _guard: std::fs::File,
+    dir: PathBuf,
+}
+
+impl Drop for ManagerLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.dir.join("owner.json"));
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
+fn acquire_lock(root: &std::path::Path, app: &std::path::Path) -> Result<ManagerLock, ApiError> {
     let lock = root.join("manager.lock");
     std::fs::create_dir_all(root)?;
-    if std::fs::create_dir(&lock).is_err() {
+    // 创建目录和写 owner.json 之间有空档。先锁住固定文件，再检查旧版留下的进程号。
+    let guard = host::process::exclusive_lock(&root.join("manager.guard"), false)
+        .map_err(|e| ApiError::bad(format!("无法独占数据目录，请先关闭其他小镇管理服务：{e}")))?;
+    if let Err(e) = std::fs::create_dir(&lock) {
+        if e.kind() != std::io::ErrorKind::AlreadyExists
+            || !std::fs::symlink_metadata(&lock)?.is_dir()
+        {
+            return Err(e.into());
+        }
         let owner = storage::read_json(&lock.join("owner.json")).ok();
-        let pid = owner.and_then(|o| o["pid"].as_u64());
+        let pid = owner
+            .filter(|o| o["guarded"] != true)
+            .and_then(|o| o["pid"].as_u64());
         let running = pid
             .and_then(|pid| u32::try_from(pid).ok())
             .is_some_and(host::process::still_running);
         if running {
             return Err(ApiError::bad("此数据目录已有小镇管理服务，请先关闭该服务"));
         }
-        let _ = std::fs::remove_dir_all(&lock);
-        std::fs::create_dir(&lock)?;
     }
     storage::write_json(
         &lock.join("owner.json"),
-        &json!({ "pid": std::process::id(), "source": app.to_string_lossy() }),
+        &json!({ "pid": std::process::id(), "source": app.to_string_lossy(), "guarded": true }),
     )?;
-    Ok(lock)
+    Ok(ManagerLock {
+        _guard: guard,
+        dir: lock,
+    })
 }
 
 fn bind(port: u16) -> Result<TcpListener, String> {
@@ -230,12 +241,43 @@ fn bind(port: u16) -> Result<TcpListener, String> {
 }
 
 pub fn run(options: Options) -> Result<(), String> {
+    let _lock = acquire_lock(&options.root, &options.app).map_err(|e| e.message)?;
     let storage = Storage::new(options.root.clone(), options.app.clone());
     storage.init().map_err(|e| e.message)?;
-    let lock = acquire_lock(&options.root, &options.app).map_err(|e| e.message)?;
-    let served = serve(options, storage);
-    let _ = std::fs::remove_dir_all(&lock);
-    served
+    serve(options, storage)
+}
+
+// 有连接就马上处理，空闲时每 100 毫秒检查一次退出标记。固定睡眠会让页面上
+// 每个串行请求都多等一轮，尤其是分批加载的小文件和进度查询。
+fn wait_for_client(listener: &TcpListener) {
+    #[cfg(unix)]
+    let result = {
+        use std::os::fd::AsRawFd;
+        let mut fd = libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: listener 和唯一的 pollfd 在调用期间都有效。
+        unsafe { libc::poll(&mut fd, 1, 100) }
+    };
+    #[cfg(windows)]
+    let result = {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{WSAPoll, POLLRDNORM, WSAPOLLFD};
+        let mut fd = WSAPOLLFD {
+            fd: listener.as_raw_socket() as _,
+            events: POLLRDNORM,
+            revents: 0,
+        };
+        // SAFETY: listener 和唯一的 WSAPOLLFD 在调用期间都有效。
+        unsafe { WSAPoll(&mut fd, 1, 100) }
+    };
+    #[cfg(not(any(unix, windows)))]
+    let result = -1;
+    if result < 0 {
+        std::thread::sleep(Duration::from_millis(30));
+    }
 }
 
 fn serve(options: Options, storage: Storage) -> Result<(), String> {
@@ -267,7 +309,6 @@ fn serve(options: Options, storage: Storage) -> Result<(), String> {
         config,
         drafts: creation::Drafts::default(),
         downloads: builtin::Downloads::default(),
-        displaced: Default::default(),
         opening: Mutex::new(()),
     });
     while !host::process::stopping() {
@@ -277,9 +318,12 @@ fn serve(options: Options, storage: Storage) -> Result<(), String> {
                 std::thread::spawn(move || connection(&app, stream));
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(30));
+                wait_for_client(&listener);
             }
-            Err(e) => eprintln!("[town-manager] {e}"),
+            Err(e) => {
+                eprintln!("[town-manager] {e}");
+                std::thread::sleep(Duration::from_millis(100));
+            }
         }
     }
     // 等已经开始的开镇完成登记；否则退出清单可能漏掉仍在启动的 host。锁顺序与 open 相同。
@@ -302,14 +346,20 @@ fn serve(options: Options, storage: Storage) -> Result<(), String> {
 fn connection(app: &App, mut stream: TcpStream) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let request = match http::read_request(&mut stream) {
         Ok(Some(request)) => request,
         Ok(None) => return,
         Err(e) => {
-            let error = ApiError::new(413, e.to_string());
+            let status = if e.kind() == std::io::ErrorKind::FileTooLarge {
+                413
+            } else {
+                400
+            };
+            let error = ApiError::new(status, e.to_string());
             let _ = http::write_response(
                 &mut stream,
-                &http::Response::json(413, &error.body()),
+                &http::Response::json(status, &error.body()),
                 false,
             );
             return;

@@ -126,7 +126,7 @@ export function createDirector(map: GameMap, source: ReplaySource, clock: Virtua
       if (!clock.holding) director.hold()
       reel += ms
       source.pump(reel)
-      map.requestFrame?.()
+      map.requestFrame?.(true)
       clock.advance(ms)
     },
     /** 马上摆到这个机位 */

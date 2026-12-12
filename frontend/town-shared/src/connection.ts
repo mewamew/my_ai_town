@@ -123,30 +123,34 @@ export function createConnection(
       return
     }
     events.reopening?.()
-    reopen()
-      .then((next) => (endpoint = next))
-      .then(
-        () => (reconnectTimer = setTimeout(connect, 1000)),
-        (error) => {
-          if (error instanceof TownDisplaced) {
-            paused = true
-            events.displaced?.(error.message)
-            return
-          }
-          // 管理服务也没回应：过一会儿接着试
-          reconnectTimer = setTimeout(connect, 1000)
+    reopen().then(
+      (next) => {
+        if (stopped) return
+        endpoint = next
+        reconnectTimer = setTimeout(connect, 1000)
+      },
+      (error) => {
+        if (stopped) return
+        if (error instanceof TownDisplaced) {
+          paused = true
+          events.displaced?.(error.message)
+          return
         }
-      )
+        // 管理服务也没回应：过一会儿接着试
+        reconnectTimer = setTimeout(connect, 1000)
+      }
+    )
   }
 
   function connect() {
-    if (stopped) return
+    if (stopped || paused || ws) return
     ws = new WebSocket(endpoint)
     verified = !identity
     ws.onopen = () => {
       if (verified) joined()
     }
     ws.onclose = () => {
+      ws = null
       failPending()
       if (online) events.disconnected()
       online = false

@@ -100,13 +100,18 @@ impl Manager {
 
     /// 发一个原始请求，返回状态码和整段响应（服务端每次都关连接）。
     fn request(&self, head: &str, body: &str) -> (u16, String) {
-        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
         let length = if body.is_empty() {
             String::new()
         } else {
             format!("Content-Length: {}\r\n", body.len())
         };
-        write!(stream, "{head}{length}\r\n{body}").unwrap();
+        self.exchange(&format!("{head}{length}\r\n{body}"))
+    }
+
+    fn exchange(&self, request: &str) -> (u16, String) {
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
         let mut response = String::new();
         stream.read_to_string(&mut response).unwrap();
         let status = response[9..12].parse().unwrap();
@@ -155,9 +160,23 @@ fn town_api_needs_session_and_static_files_stay_in_web_dir() {
     );
     assert_eq!(manager.request(&post, "{}").0, 403);
 
+    // 断线时恰好收到了可解析的 JSON，也不能执行这次没发完的关闭请求。
+    let interrupted = format!(
+        "POST /api/towns/default-town/close HTTP/1.1\r\nHost: 127.0.0.1\r\n{cookie}\
+         X-Town-Client: 1\r\nContent-Type: application/json\r\nContent-Length: 9\r\n\r\n{{}}"
+    );
+    assert_eq!(manager.exchange(&interrupted).0, 400);
+
     // 静态文件只认前端目录里的文件名
     assert_eq!(manager.get("/", "").0, 200);
     assert_eq!(manager.get("/assets/app.js", "").0, 200);
+    // WebView 用 Range 读音频。请求片段时长度与字节位置要一致，错误范围不能退化成整份。
+    let (status, partial) = manager.get("/assets/app.js", "Range: bytes=1-3\r\n");
+    assert_eq!(status, 206);
+    assert!(partial.contains("Content-Range: bytes 1-3/6\r\n"));
+    assert!(partial.contains("Content-Length: 3\r\n"));
+    assert!(partial.ends_with("\r\n\r\noid"));
+    assert_eq!(manager.get("/assets/app.js", "Range: bytes=1-x\r\n").0, 416);
     for path in [
         "/assets/../app/config/application.json",
         "/assets/..%2Fapp%2Fconfig%2Fapplication.json",

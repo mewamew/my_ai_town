@@ -37,6 +37,30 @@ fn go(locale: &str) -> ActionDraft {
 }
 
 #[test]
+fn restoring_must_keep_the_execution_order_of_a_group() {
+    let mut w = world();
+    let revision = w.actor("r1").unwrap().actions.revision;
+    let steps = [
+        go("loc_b"),
+        action("取用木料", Some("wood")),
+        action("制作器物", Some("bench")),
+    ];
+    w.run_actions("r1", "trip", revision, &steps).unwrap();
+    let mut swapped = serde_json::to_value(w.snapshot()).unwrap();
+    swapped["actors"]["r1"]["plan"]
+        .as_array_mut()
+        .unwrap()
+        .swap(1, 2);
+    assert!(w
+        .restore_snapshot(serde_json::from_value(swapped).unwrap())
+        .is_err());
+    w.step(30.0);
+    let group = w.action_group("r1", "trip").unwrap();
+    assert_eq!(group.status, protocol::GroupStatus::Succeeded);
+    w.restore_snapshot(w.snapshot()).unwrap();
+}
+
+#[test]
 fn whole_group_validation_does_not_install_a_valid_prefix() {
     let mut w = world();
     let revision = w.actor("r1").unwrap().actions.revision;

@@ -31,7 +31,7 @@ mod migration;
 mod residents;
 mod retired_commissions;
 use migration::{Backup, SCHEMA_VERSION};
-use residents::{ResidentFiles, ResidentStore, Residents};
+use residents::{Projection, ResidentFiles, ResidentStore, Residents};
 
 /// 周期存盘隔多久一次。强杀或断电最多丢这么久的进度；命令、事务和正常退出都当场存。
 pub const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(30);
@@ -116,7 +116,7 @@ struct Commit {
     /// world.json 的新内容；None 表示内容没变，只补做上次没做成的整理
     world: Option<Arc<Vec<u8>>>,
     /// 提交之后记忆目录和流水的清单：可读目录、用不着的旧文件照它们整理
-    manifest: Residents,
+    manifest: Projection,
     journal: history::Manifest,
 }
 
@@ -173,7 +173,11 @@ impl Disk {
     }
 
     /// 可读目录对齐清单；清单里没有的旧记忆版本、旧流水卷和没提交成的流水尾巴删掉。
-    fn tidy(&mut self, manifest: &Residents, journal: &history::Manifest) -> Result<(), HostError> {
+    fn tidy(
+        &mut self,
+        manifest: &Projection,
+        journal: &history::Manifest,
+    ) -> Result<(), HostError> {
         self.residents.publish(manifest)?;
         history::tidy(&self.history, journal)
     }
@@ -234,14 +238,13 @@ impl SaveStore {
                 "存档文件不能是符号链接，请使用实际文件路径".into(),
             ));
         }
-        let lock = private_file(&sidecar(&path, ".lock"), false)
-            .map_err(|e| HostError::Save(format!("打开存档锁失败：{e}")))?;
-        crate::process::lock_file(&lock, false).map_err(|e| {
-            HostError::Save(format!(
-                "无法独占存档 {}，可能有另一个 host 正在使用：{e}",
-                path.display()
-            ))
-        })?;
+        let lock =
+            crate::process::exclusive_lock(&sidecar(&path, ".lock"), false).map_err(|e| {
+                HostError::Save(format!(
+                    "无法独占存档 {}，可能有另一个 host 正在使用：{e}",
+                    path.display()
+                ))
+            })?;
         let disk = Disk {
             residents: ResidentFiles::new(&path),
             history: history::dir_for(&path),
@@ -332,6 +335,8 @@ impl SaveStore {
         if !valid_speed(saved.speed) {
             return Err(HostError::Save("存档速度无效，原文件已保留".into()));
         }
+        // 校验失败时不能动原来的流水或记忆目录，即使清单以外还有未提交的内容。
+        saved.world_settings.validate()?;
         // v6 起历史在流水里：读回来核对摘要，世界的装回快照，记忆记录装回各人的会话。
         // 之前的存档清单是空的，历史本来就在 world.json 和记忆文件里，下面照旧读。
         let (lines, tail) = self.journal.read(&saved.history)?;
@@ -396,9 +401,13 @@ impl SaveStore {
             self.write_backup(backup, &bytes, &saved.resident_files, &saved.history)?;
         }
         if migrated.from_version >= 2 {
-            lock(&self.disk).tidy(&saved.resident_files, &saved.history)?;
+            let projection = saved
+                .resident_files
+                .into_iter()
+                .map(|(actor, files)| (actor, Arc::new(files)))
+                .collect();
+            lock(&self.disk).tidy(&projection, &saved.history)?;
         }
-        saved.world_settings.validate()?;
         // 读成了：之后的存盘从盘上这份接着写。旧存档没有流水，第一次存盘把全部历史写进去。
         let agent = saved.resident_agent.as_ref().map(|a| &a.runtime);
         if migrated.from_version >= 6 {
@@ -550,7 +559,7 @@ impl SaveStore {
         let saved = SaveFile {
             world_settings: world_settings.clone(),
             schema_version: SCHEMA_VERSION,
-            resident_files: stage.listed.clone(),
+            resident_files: std::mem::take(&mut stage.listed),
             world_key: self.world_key.clone(),
             speed,
             world: detached.snapshot,
@@ -686,21 +695,83 @@ fn write_failed(path: &Path, error: io::Error) -> HostError {
 /// 原子写入的两段：Err 是换名之前失败，目标文件没动；Ok(Some(错误)) 是已经换成新内容，
 /// 只是目录落盘没确认。
 fn replace(path: &Path, bytes: &[u8]) -> io::Result<Option<io::Error>> {
-    let dir = match path.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir,
-        _ => Path::new("."),
-    };
-    fs::create_dir_all(dir)?;
+    let temporary = prepare(path, bytes)?;
+    publish(temporary, path)
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+// 写到一半失败，或者同批另一份文件准备失败，都不能留下未提交的配置和密钥。
+struct Prepared(PathBuf);
+
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+}
+
+fn prepare(path: &Path, bytes: &[u8]) -> io::Result<Prepared> {
+    fs::create_dir_all(parent_dir(path))?;
     let temporary = sidecar(path, ".tmp");
     let mut file = private_file(&temporary, true)?;
+    let temporary = Prepared(temporary);
     file.write_all(bytes)?;
     file.sync_all()?;
-    fs::rename(&temporary, path)?;
+    Ok(temporary)
+}
+
+fn publish(mut temporary: Prepared, path: &Path) -> io::Result<Option<io::Error>> {
+    fs::rename(&temporary.0, path)?;
+    temporary.0.clear();
     #[cfg(unix)]
-    if let Err(error) = File::open(dir).and_then(|dir| dir.sync_all()) {
+    if let Err(error) = File::open(parent_dir(path)).and_then(|dir| dir.sync_all()) {
         return Ok(Some(error));
     }
     Ok(None)
+}
+
+/// 模型配置与密钥共用同一把锁。两份先写完再换名，第二次换名失败则恢复第一份原文。
+/// 两次换名之间断电仍可能只写成一份，不能当成文件系统的跨文件原子事务。
+pub(crate) fn write_pair(
+    first: &Path,
+    first_bytes: &[u8],
+    second: &Path,
+    second_bytes: &[u8],
+) -> Result<(), HostError> {
+    if first == second || sidecar(first, ".tmp") == second || sidecar(second, ".tmp") == first {
+        return Err(HostError::Config("模型配置与密钥的文件路径冲突".into()));
+    }
+    let original = match fs::read(first) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(HostError::Io(format!("读取模型配置失败：{e}"))),
+    };
+    let a = prepare(first, first_bytes).map_err(|e| write_failed(first, e))?;
+    let b = prepare(second, second_bytes).map_err(|e| write_failed(second, e))?;
+    let synced_first = publish(a, first).map_err(|e| write_failed(first, e))?;
+    let synced_second = publish(b, second).map_err(|e| {
+        let rollback = match original {
+            Some(bytes) => atomic_write(first, &bytes),
+            None => fs::remove_file(first).map_err(|e| write_failed(first, e)),
+        };
+        match rollback {
+            Ok(()) => write_failed(second, e),
+            Err(other) => HostError::Io(format!("保存密钥失败：{e}，恢复模型配置也失败：{other}")),
+        }
+    })?;
+    if let Some(e) = synced_first {
+        return Err(write_failed(first, e));
+    }
+    if let Some(e) = synced_second {
+        return Err(write_failed(second, e));
+    }
+    Ok(())
 }
 
 fn sidecar(path: &Path, suffix: &str) -> PathBuf {

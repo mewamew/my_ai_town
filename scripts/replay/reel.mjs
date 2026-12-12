@@ -31,16 +31,31 @@ function withAgentMarks(member) {
   }
 }
 
-/** 一段的原文 → 一行行的对象；进程意外退出时最后一行可能没写完，丢掉它 */
-export function parseSegment(text) {
+/** 只有整卷最后一段允许在进程退出时剩下半行。 */
+export function parseSegment(text, last = true) {
   const lines = []
-  for (const raw of text.split('\n')) {
+  for (let from = 0, n = 1; from < text.length; n++) {
+    const end = text.indexOf('\n', from)
+    const raw = text.slice(from, end < 0 ? text.length : end)
+    from = end < 0 ? text.length : end + 1
     if (!raw) continue
+    let line
     try {
-      lines.push(JSON.parse(raw))
+      line = JSON.parse(raw)
     } catch {
-      break
+      if (last && end < 0) break
+      throw Error(`录像段第 ${n} 行损坏`)
     }
+    const msg = line?.m ?? line?.k ?? line?.d
+    if (
+      !Number.isSafeInteger(line?.t) ||
+      line.t < 0 ||
+      !msg ||
+      typeof msg !== 'object' ||
+      Array.isArray(msg)
+    )
+      throw Error(`录像段第 ${n} 行缺少时刻或消息`)
+    lines.push(line)
   }
   return lines
 }
@@ -77,7 +92,6 @@ export function createRosterState() {
         top = { ...top, ...d.s }
         for (const key of d.u ?? []) delete top[key]
       }
-      members = new Map(members)
       for (const [id, fields] of Object.entries(d.m ?? {})) {
         const member = { ...members.get(id), ...fields }
         members.set(id, fields.resident_agent ? withAgentMarks(member) : member)
@@ -116,11 +130,13 @@ export function* messages(lines, state = createRosterState()) {
 /** 段文件名 → 段号；不是段文件时为 null。同一段既有 .jsonl.gz 又有 .jsonl 时以压好的为准 */
 export function segmentIndex(name) {
   const match = /^(\d{3,})\.jsonl(\.gz)?$/.exec(name)
-  return match ? Number(match[1]) : null
+  if (!match) return null
+  const index = Number(match[1])
+  return Number.isSafeInteger(index) && String(index).padStart(3, '0') === match[1] ? index : null
 }
 
 /** 一卷里的段文件，按段号排好；同一段只留一个（压好的优先） */
-export function segmentFiles(names) {
+export function segmentFiles(names, expected = 0) {
   const best = new Map()
   for (const name of names) {
     const index = segmentIndex(name)
@@ -128,5 +144,10 @@ export function segmentFiles(names) {
     const packed = name.endsWith('.gz')
     if (!best.has(index) || packed) best.set(index, name)
   }
-  return [...best.entries()].sort((a, b) => a[0] - b[0]).map(([, name]) => name)
+  const files = []
+  for (let i = 0; i < Math.max(expected, best.size); i++) {
+    if (!best.has(i)) throw Error(`录像缺少第 ${i + 1} 段`)
+    files.push(best.get(i))
+  }
+  return files
 }

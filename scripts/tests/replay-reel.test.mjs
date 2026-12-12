@@ -26,6 +26,14 @@ const canonical = (value) =>
   )
 const distinct = (list) => list.filter((item, i) => i === 0 || item !== list[i - 1])
 
+test('录像只容忍末尾没写完的一行，段内损坏须指出位置', () => {
+  const first = '{"t":1,"k":{}}\n'
+  assert.deepEqual(parseSegment(first + '{"t":2'), [{ t: 1, k: {} }])
+  assert.throws(() => parseSegment(first + '{"t":2', false), /第 2 行/)
+  assert.throws(() => segmentFiles(['000.jsonl.gz', '002.jsonl']), /缺少第 2 段/)
+  assert.throws(() => parseSegment(first + '{bad}\n{"t":3,"d":{}}\n'), /第 2 行/)
+})
+
 test('录下的一卷读回来，页面当时收到的名册和世界日志一份不差', () => {
   assert.ok(
     fs.existsSync(sample),

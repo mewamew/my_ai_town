@@ -16,7 +16,7 @@ import { createReconnectHint } from './shell/reconnect'
 import { installFirstRun } from './shell/firstRun'
 import { createGameMenu } from './shell/menu'
 import { installMapButtons, showConnection } from './shell/topbar'
-import { reopenTown } from './townApi'
+import { closeTown, reopenTown } from './townApi'
 import { installMobileChrome } from './mobile/chrome'
 import { createGuide, guideDone } from './mobile/guide'
 import { prefabOf } from './prefabs'
@@ -62,6 +62,18 @@ export function startGameShell(
     topology.places.find((p) => p.arrival_station === id)?.name ??
     id
   const reconnect = createReconnectHint($('map'))
+  async function reopen(automatic: boolean) {
+    const entry = await reopenTown(selectedMap.id, automatic)
+    if (listeners.signal.aborted) {
+      // 旧页面离开时已用旧凭证关过一次，晚到的打开结果要用它自己的新凭证收尾。
+      if (entry.lease) await closeTown(selectedMap.id, entry.lease, true)
+      throw new Error('已经离开小镇')
+    }
+    if (entry.mapHash !== selectedMap.mapHash) throw new Error('地图已变化')
+    selectedMap.endpoint = entry.endpoint
+    selectedMap.lease = entry.lease
+    return entry.endpoint
+  }
   // 连接的回调只在 connect() 之后触发，那时面板都已建好
   const handlers: ConnectionEvents = {
     message: (message) => panels.registry.dispatch(message),
@@ -83,11 +95,7 @@ export function startGameShell(
     // 另一个页面进了别的小镇：说清原因，玩家点「回到这个小镇」才重新打开（会挤掉那边）
     displaced: (message) =>
       reconnect.displaced(message, async () => {
-        const entry = await reopenTown(selectedMap.id, false)
-        if (entry.mapHash !== selectedMap.mapHash) throw new Error('地图已变化')
-        selectedMap.endpoint = entry.endpoint
-        selectedMap.lease = entry.lease
-        connection.resume(entry.endpoint)
+        connection.resume(await reopen(false))
       }),
     local: (text, warning) => events.pushLocal(text, warning),
   }
@@ -99,13 +107,7 @@ export function startGameShell(
         handlers,
         { townId: selectedMap.id, mapHash: selectedMap.mapHash },
         // 世界进程不在了：请管理服务从存档重新打开，换新地址接着连；之后离开时用新的打开凭证关
-        async () => {
-          const entry = await reopenTown(selectedMap.id)
-          if (entry.mapHash !== selectedMap.mapHash) throw new Error('地图已变化')
-          selectedMap.endpoint = entry.endpoint
-          selectedMap.lease = entry.lease
-          return entry.endpoint
-        }
+        () => reopen(true)
       )
   const normalSpeed = options.normalSpeed ?? 1
   // 一句话建的小镇：世界观建议给首次对话框和开局向导，适合住进来的人给向导；内置地图自带的世界观同样用

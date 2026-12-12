@@ -323,6 +323,13 @@ fn failed_world_commit_cannot_bring_the_future_back_and_restore_repairs_projecti
     drop(store);
 
     fs::remove_dir(d.dir.join("world.json.tmp")).unwrap();
+    // 坏档不能触发流水清理，连未提交的尾巴也要留下，供恢复时核对。
+    let mut invalid = disk;
+    invalid["world_settings"]["worldview"] = json!("字".repeat(6001));
+    fs::write(d.save(), invalid.to_string()).unwrap();
+    assert!(d.store().restore_bundle(&mut world()).is_err());
+    assert_eq!(fs::metadata(&journal).unwrap().len(), tail.len() as u64);
+    fs::write(d.save(), &committed).unwrap();
     fs::write(&page, "投影损坏").unwrap();
     let mut store = d.store();
     let mut restored = world();
@@ -347,6 +354,29 @@ fn failed_world_commit_cannot_bring_the_future_back_and_restore_repairs_projecti
     let mut again = world();
     d.store().restore_bundle(&mut again).unwrap().unwrap();
     assert_eq!(json!(again.snapshot()), json!(restored.snapshot()));
+}
+
+#[cfg(unix)]
+#[test]
+fn restoring_an_empty_world_never_cleans_a_linked_history_directory() {
+    let d = Scratch::new();
+    let topo = crate::support::read_json(&crate::support::fixture("two_places.json"));
+    let mut empty = World::new(
+        Topology::from_json(&topo.to_string(), &kernel::props::Catalog::default()).unwrap(),
+        420.0,
+        crate::support::need_rules(),
+    );
+    d.store()
+        .checkpoint_bundle(&empty, 0.0, &Default::default(), None, None, true)
+        .unwrap();
+    let other = d.dir.join("other-world");
+    fs::create_dir(&other).unwrap();
+    let record = other.join("000001.jsonl");
+    fs::write(&record, "别的小镇的记录").unwrap();
+    std::os::unix::fs::symlink(&other, d.dir.join("history")).unwrap();
+    let result = d.store().restore_bundle(&mut empty);
+    assert_eq!(fs::read_to_string(record).unwrap(), "别的小镇的记录");
+    assert!(result.is_err());
 }
 
 #[cfg(unix)]

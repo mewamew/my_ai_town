@@ -36,6 +36,8 @@ import android.widget.Toast;
 import android.window.OnBackInvokedDispatcher;
 
 import java.net.URLEncoder;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
 
 /**
  * 外壳只做系统层的事：启动本机服务、承载页面、返回键、前后台切换、系统栏颜色。
@@ -45,6 +47,8 @@ public class MainActivity extends Activity {
     private static final int FILE_REQUEST = 41;
     private static final int NIGHT = 0xFF111412;
     private static final int PAPER = 0xFFF5F4F0;
+    // 启动、退出和紧接着的重开按顺序交给同一个后台线程。退出时不能让界面等解包或存盘。
+    private static final Executor SERVICE = Executors.newSingleThreadExecutor();
 
     private FrameLayout root;
     private WebView web;
@@ -53,6 +57,7 @@ public class MainActivity extends Activity {
     private ValueCallback<Uri[]> fileCallback;
     private long lastBackAt;
     private boolean loaded;
+    private boolean starting;
 
     /** 手机只做竖屏；平板和展开的折叠屏（最短边 ≥ 600dp）横竖都可以，页面按宽度换布局。
      *  折叠屏开合时界面不重建（见清单的 configChanges），所以每次尺寸变化都重新判断一次。 */
@@ -84,7 +89,7 @@ public class MainActivity extends Activity {
         setBars(NIGHT, false);
         configureWeb();
         registerBack();
-        startTown();
+        startTown(null);
     }
 
     private View buildSplash() {
@@ -216,16 +221,28 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void startTown() {
-        new Thread(() -> {
+    private void startTown(String next) {
+        if (starting) return;
+        starting = true;
+        SERVICE.execute(() -> {
             try {
-                String url = TownRuntime.get(this).start();
-                runOnUiThread(() -> web.loadUrl(url));
+                String url = TownRuntime.get(this).start()
+                        + (next == null ? "" : "&next=" + URLEncoder.encode(next, "UTF-8"));
+                runOnUiThread(() -> {
+                    starting = false;
+                    if (!isFinishing() && !isDestroyed()) web.loadUrl(url);
+                });
             } catch (Exception e) {
                 Log.e("TownRuntime", "start failed", e);
-                runOnUiThread(() -> status.setText("小镇服务没有启动：" + e.getMessage() + "\n请完全退出后重新打开。"));
+                runOnUiThread(() -> {
+                    starting = false;
+                    if (isFinishing() || isDestroyed()) return;
+                    String message = "小镇服务没有启动：" + e.getMessage();
+                    if (loaded) Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+                    else status.setText(message + "\n请完全退出后重新打开。");
+                });
             }
-        }, "town-start").start();
+        });
     }
 
     private void registerBack() {
@@ -283,20 +300,17 @@ public class MainActivity extends Activity {
         Uri page = Uri.parse(web.getUrl() == null ? "/" : web.getUrl());
         String next = (page.getEncodedPath() == null ? "/" : page.getEncodedPath())
                 + (page.getEncodedQuery() == null ? "" : "?" + page.getEncodedQuery());
-        new Thread(() -> {
-            try {
-                String url = TownRuntime.get(this).start() + "&next=" + URLEncoder.encode(next, "UTF-8");
-                runOnUiThread(() -> web.loadUrl(url));
-            } catch (Exception e) {
-                Log.e("TownRuntime", "restart failed", e);
-                runOnUiThread(() -> Toast.makeText(this, "小镇服务没有启动：" + e.getMessage(), Toast.LENGTH_LONG).show());
-            }
-        }, "town-restart").start();
+        startTown(next);
     }
 
     @Override
     protected void onDestroy() {
-        if (isFinishing()) TownRuntime.get(this).stop();
+        if (isFinishing()) SERVICE.execute(TownRuntime.get(this)::stop);
+        if (fileCallback != null) {
+            fileCallback.onReceiveValue(null);
+            fileCallback = null;
+        }
+        root.removeView(web);
         web.destroy();
         super.onDestroy();
     }

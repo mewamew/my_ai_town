@@ -33,6 +33,33 @@ fn bounded(q: &AgentRequest, r: &ResidentRuntime) {
 }
 
 #[test]
+fn truncated_reading_keeps_the_change_notice_in_the_saved_source() {
+    use agent::context::input::{tool_result, InputState, ReadSource};
+    let mut input = InputState::default();
+    let output = tool_result(
+        &mut input,
+        json!({"ok":true,"result":{
+            "readable":{"id":"paper", "previously_read":true,"previous_version":"a","version":"b"},
+            "text":"公告".repeat(ITEM_BYTES)
+        }}),
+    );
+    let source = output["result"]["context_source"].as_u64().unwrap();
+    let saved = input
+        .read(ReadSource {
+            source,
+            pointer: "/readable".into(),
+            offset: 0,
+            limit: 1000,
+        })
+        .unwrap();
+    let fact: Value = serde_json::from_str(saved["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        fact,
+        json!({"id":"paper","previously_read":true,"changed_since_last_read":true})
+    );
+}
+
+#[test]
 fn oversized_results_and_old_rounds_preserve_goals_sources_and_restart_continuity() {
     growing_map_and_active_chat_keep_bounded_views_and_a_stable_prefix();
     let mut w = world();

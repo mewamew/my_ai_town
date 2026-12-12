@@ -179,8 +179,8 @@ export interface GameMap {
   /** 地图每次画之前调 hook（镜头跟随放在这里，和人物、名字同一帧到位），hook 返回这一帧挪了镜头；
    *  地图不逐帧画时返回 false，调用方自己逐帧跑 */
   setFrameHook?(hook: ((t: number) => boolean) | null): boolean
-  /** 下一帧就画，不等节拍 */
-  requestFrame?(): void
+  /** 下一帧就画。逐帧拍摄时传 true，即使时间没走也要画出刚切换的机位 */
+  requestFrame?(force?: boolean): void
   /** 「跟随中」：镜头每帧锁住这位村民，人始终在露出来那块的正中间，走动、拐弯、停下时平滑跟着；
    *  null 停止。玩家拖动地图时停止跟随并调 onStop。没有实现时外壳退回人快出画面才挪过去 */
   watch?(id: string | null, onStop?: () => void): void

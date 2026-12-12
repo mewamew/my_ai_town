@@ -9,6 +9,10 @@ pub(crate) fn field(state: &mut InputState, object: &mut Value, key: &str, bytes
     let Some(value) = object.get_mut(key) else {
         return;
     };
+    if !value.is_array() {
+        *value = state.bound(value.take(), bytes);
+        return;
+    }
     if wire_len(value) <= bytes {
         return;
     }
@@ -25,8 +29,6 @@ pub(crate) fn field(state: &mut InputState, object: &mut Value, key: &str, bytes
         items.truncate(keep);
         object[format!("{key}_source")] =
             json!({"context_source":source,"truncated":true,"shown_items":keep});
-    } else {
-        *value = state.bound(value.take(), bytes);
     }
 }
 

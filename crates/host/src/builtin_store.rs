@@ -23,6 +23,7 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -40,6 +41,12 @@ const SPARE: u64 = 64 << 20;
 const RETRY_MAX: Duration = Duration::from_secs(60);
 /// 文件连着几次对不上就不再自动重下，等玩家点重试。
 const BAD_FILES: u32 = 2;
+
+// 页面操作与下载线程共享临时文件。目标切换、打开分片和最后安装串行，等网络和算校验值不占锁。
+fn changing() -> MutexGuard<'static, ()> {
+    static CHANGE: Mutex<()> = Mutex::new(());
+    CHANGE.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// 清单里的一个版本。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -137,27 +144,33 @@ impl Store {
         let bytes = serde_json::to_vec_pretty(value).map_err(|e| HostError::Io(e.to_string()))?;
         atomic_write(&self.path(name), &bytes)
     }
-    fn remove(&self, name: &str) {
-        let _ = fs::remove_file(self.path(name));
+    fn remove(&self, name: &str) -> Result<(), HostError> {
+        match fs::remove_file(self.path(name)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(HostError::Io(format!("删除内置模型文件 {name} 失败：{e}"))),
+        }
     }
     fn part_len(&self) -> u64 {
         fs::metadata(self.path(PART)).map_or(0, |m| m.len())
     }
     fn installed(&self) -> Option<Installed> {
-        if !self.path(builtin::MODEL).is_file() {
+        let meta = fs::metadata(self.path(builtin::MODEL)).ok()?;
+        if !meta.is_file() {
             return None;
         }
-        self.read(INSTALLED).or_else(|| {
-            // 认不出是哪一版（比如旧的安卓包解出来的）：先当本机的模型用，看清单时再认
-            let size = fs::metadata(self.path(builtin::MODEL)).map_or(0, |m| m.len());
-            Some(Installed {
-                version: Version {
-                    size,
-                    ..Version::default()
-                },
-                installed_at: 0,
+        self.read::<Installed>(INSTALLED)
+            .filter(|i| i.version.size == meta.len())
+            .or_else(|| {
+                // 认不出是哪一版（比如旧的安卓包解出来的）：先当本机的模型用，看清单时再认
+                Some(Installed {
+                    version: Version {
+                        size: meta.len(),
+                        ..Version::default()
+                    },
+                    installed_at: 0,
+                })
             })
-        })
     }
     fn beat(&self, state: &str) -> Result<(), HostError> {
         self.progress(Progress {
@@ -188,6 +201,12 @@ fn now_ms() -> u64 {
 /// download.state：running / verifying / paused / error-net / error-space / error-file；
 /// resume 表示是被打断的（应用关掉过），不是玩家点的暂停，页面可以自己接着下。
 pub fn status(app: &Application) -> Result<Value, HostError> {
+    let _guard = changing();
+    Ok(snapshot(app))
+}
+
+/// 在同一把锁里读安装记录和下载进度，不能把旧进度拼到新目标上。
+fn snapshot(app: &Application) -> Value {
     let store = Store::of(app);
     let installed = store.installed();
     let latest: Latest = store.read(LATEST).unwrap_or_default();
@@ -218,7 +237,7 @@ pub fn status(app: &Application) -> Result<Value, HostError> {
         view["free"] = json!(progress.free);
         view
     });
-    Ok(json!({
+    json!({
         "supported": builtin::supported(app),
         "installed": installed.map(|i| i.version.view()),
         "latest": latest.latest.as_ref().map(Version::view),
@@ -227,7 +246,7 @@ pub fn status(app: &Application) -> Result<Value, HostError> {
         "checked_at": (latest.checked_at > 0).then_some(latest.checked_at),
         "auto": prefs.auto,
         "download": download,
-    }))
+    })
 }
 
 /// 看一眼发布处有没有新版本。认不出版本的本机模型顺便核对一下是哪一版。
@@ -252,9 +271,8 @@ pub fn check(app: &Application) -> Result<Value, HostError> {
     let latest = newest(|f| f == builtin::FORMAT);
     let needs_app =
         newest(|f| f > builtin::FORMAT).filter(|v| latest.as_ref().is_none_or(|l| v.date > l.date));
-    if store.path(builtin::MODEL).is_file() && !store.path(INSTALLED).is_file() {
-        recognize(&store, &manifest.models)?;
-    }
+    recognize(&store, &manifest.models)?;
+    let _guard = changing();
     store.write(
         LATEST,
         &Latest {
@@ -263,17 +281,33 @@ pub fn check(app: &Application) -> Result<Value, HostError> {
             needs_app,
         },
     )?;
-    status(app)
+    Ok(snapshot(app))
 }
 
 /// 没有记录的模型文件按 sha256 认是清单里的哪一版；都对不上就记成认不出的版本，下次不再重算。
 fn recognize(store: &Store, versions: &[Version]) -> Result<(), HostError> {
     let model = store.path(builtin::MODEL);
-    let sha256 = digest(&model, || {}).map_err(|e| HostError::Io(format!("读取模型失败：{e}")))?;
-    let size = fs::metadata(&model).map_or(0, |m| m.len());
+    let Ok(before) = fs::metadata(&model) else {
+        return Ok(());
+    };
+    if !before.is_file() || store.path(INSTALLED).is_file() {
+        return Ok(());
+    }
+    // 旧包的模型可能有几百 MB。校验期间允许删除或换版，写记录前再确认仍是原文件。
+    let result = digest(&model, || {});
+    let _guard = changing();
+    if store.path(INSTALLED).is_file()
+        || !fs::metadata(&model).is_ok_and(|m| {
+            m.is_file() && m.len() == before.len() && m.modified().ok() == before.modified().ok()
+        })
+    {
+        return Ok(());
+    }
+    let sha256 = result.map_err(|e| HostError::Io(format!("读取模型失败：{e}")))?;
+    let size = before.len();
     let version = versions
         .iter()
-        .find(|v| v.sha256 == sha256)
+        .find(|v| v.sha256 == sha256 && v.size == size)
         .cloned()
         .unwrap_or(Version {
             size,
@@ -293,6 +327,16 @@ fn recognize(store: &Store, versions: &[Version]) -> Result<(), HostError> {
 /// download 之后由管理服务确保有一个下载线程在跑（work）；暂停时下载线程一秒内自己停下。
 pub fn act(app: &Application, body: &Value) -> Result<Value, HostError> {
     let store = Store::of(app);
+    if body["action"] == "download"
+        && builtin::supported(app)
+        && store
+            .read::<Latest>(LATEST)
+            .and_then(|l| l.latest)
+            .is_none()
+    {
+        check(app)?;
+    }
+    let _guard = changing();
     match body["action"].as_str().unwrap_or_default() {
         "download" => {
             if !builtin::supported(app) {
@@ -301,30 +345,24 @@ pub fn act(app: &Application, body: &Value) -> Result<Value, HostError> {
                     builtin::NAME
                 )));
             }
-            let target = match store.read::<Latest>(LATEST).and_then(|l| l.latest) {
-                Some(target) => target,
-                None => {
-                    check(app)?;
-                    store
-                        .read::<Latest>(LATEST)
-                        .and_then(|l| l.latest)
-                        .ok_or_else(|| {
-                            HostError::Rejected(format!("现在还没有能下载的{}", builtin::NAME))
-                        })?
-                }
-            };
+            let target = store
+                .read::<Latest>(LATEST)
+                .and_then(|l| l.latest)
+                .ok_or_else(|| {
+                    HostError::Rejected(format!("现在还没有能下载的{}", builtin::NAME))
+                })?;
             if store
                 .installed()
                 .is_some_and(|have| have.version.sha256 == target.sha256)
             {
-                return status(app);
+                return Ok(snapshot(app));
             }
             // 换了目标：下到一半的是别的版本，从头下
             if store
                 .read::<Intent>(DOWNLOAD)
                 .is_none_or(|old| old.target.sha256 != target.sha256)
             {
-                store.remove(PART);
+                store.remove(PART)?;
             }
             store.write(DOWNLOAD, &Intent { target, run: true })?;
             // 下载线程还没起来时页面就来问：先当它在下，免得闪一下「已暂停」
@@ -338,7 +376,7 @@ pub fn act(app: &Application, body: &Value) -> Result<Value, HostError> {
         }
         "delete" => {
             for name in [DOWNLOAD, PROGRESS, PART, INSTALLED, builtin::MODEL] {
-                store.remove(name);
+                store.remove(name)?;
             }
         }
         "auto" => {
@@ -349,7 +387,7 @@ pub fn act(app: &Application, body: &Value) -> Result<Value, HostError> {
         }
         other => return Err(HostError::Rejected(format!("未知操作：{other}"))),
     }
-    status(app)
+    Ok(snapshot(app))
 }
 
 /// 下载线程：按 download.json 下到底、核对、换上；玩家暂停或换了目标就停。断网时隔一会儿自己重试，
@@ -363,6 +401,7 @@ pub fn work(app: &Application) {
     let mut retry = Duration::from_secs(1);
     let mut bad_files = 0;
     loop {
+        let guard = changing();
         let Some(target) = store
             .read::<Intent>(DOWNLOAD)
             .filter(|intent| intent.run)
@@ -370,13 +409,17 @@ pub fn work(app: &Application) {
         else {
             return;
         };
-        let have = store.part_len();
+        let mut have = store.part_len();
         if have > target.size {
-            store.remove(PART);
+            if let Err(error) = store.remove(PART) {
+                eprintln!("[builtin-model] {error}");
+                let _ = store.beat("error-file");
+                return;
+            }
+            have = 0;
         }
-        let have = store.part_len();
         if let Some(free) = free_space(&store.dir) {
-            let need = target.size - have + SPARE;
+            let need = (target.size - have).saturating_add(SPARE);
             if free < need {
                 let _ = store.progress(Progress {
                     state: "error-space".into(),
@@ -387,17 +430,23 @@ pub fn work(app: &Application) {
                 return;
             }
         }
+        drop(guard);
         if have < target.size {
             match fetch(&agent, &store, &target, have) {
                 Ok(true) => retry = Duration::from_secs(1),
                 Ok(false) => return,
                 Err(message) => {
+                    let guard = changing();
+                    if !store.wanted(&target) {
+                        return;
+                    }
                     eprintln!("[builtin-model] {message}");
                     let _ = store.progress(Progress {
                         state: "error-net".into(),
                         message: "网络断了".into(),
                         ..Progress::default()
                     });
+                    drop(guard);
                     if !wait(&store, &target, retry) {
                         return;
                     }
@@ -406,22 +455,31 @@ pub fn work(app: &Application) {
                 }
             }
         }
-        let _ = store.beat("verifying");
+        {
+            let _guard = changing();
+            if !store.wanted(&target) {
+                return;
+            }
+            let _ = store.beat("verifying");
+        }
         let part = store.path(PART);
         // 几百 MB 在手机上要算好几秒：边算边写心跳，不被当成停了
         let matches = store.part_len() == target.size
             && digest(&part, || {
-                let _ = store.beat("verifying");
+                let _guard = changing();
+                if store.wanted(&target) {
+                    let _ = store.beat("verifying");
+                }
             })
             .is_ok_and(|sha256| sha256 == target.sha256);
+        let _guard = changing();
         if !store.wanted(&target) {
             return;
         }
         if !matches {
             eprintln!("[builtin-model] {} 下载的文件对不上，删掉重下", target.date);
-            store.remove(PART);
             bad_files += 1;
-            if bad_files >= BAD_FILES {
+            if store.remove(PART).is_err() || bad_files >= BAD_FILES {
                 let _ = store.beat("error-file");
                 return;
             }
@@ -441,6 +499,7 @@ fn wait(store: &Store, target: &Version, delay: Duration) -> bool {
     let until = Instant::now() + delay;
     while Instant::now() < until {
         std::thread::sleep(Duration::from_millis(500).min(delay));
+        let _guard = changing();
         if !store.wanted(target) {
             return false;
         }
@@ -462,6 +521,11 @@ fn fetch(agent: &ureq::Agent, store: &Store, target: &Version, have: u64) -> Res
         request = request.set("Range", &format!("bytes={have}-"));
     }
     let response = request.call().map_err(|e| format!("{url}: {e}"))?;
+    // 收到响应时玩家可能已经暂停、删除或选了另一版。不要重新创建旧版分片。
+    let guard = changing();
+    if !store.wanted(target) {
+        return Ok(false);
+    }
     let part = store.path(PART);
     // 服务器不认 Range 时回整个文件：从头写。魔搭对小文件回 200 却带着 Content-Range，也算接上了
     let from = format!("bytes {have}-");
@@ -482,6 +546,7 @@ fn fetch(agent: &ureq::Agent, store: &Store, target: &Version, have: u64) -> Res
     let mut written = if append { have } else { 0 };
     let mut last = Instant::now();
     let _ = store.beat("running");
+    drop(guard);
     while written < target.size {
         let n = match reader.read(&mut buffer) {
             Ok(0) => return Err(format!("{url}: 连接提前断开")),
@@ -495,6 +560,7 @@ fn fetch(agent: &ureq::Agent, store: &Store, target: &Version, have: u64) -> Res
         written += n as u64;
         if last.elapsed() >= Duration::from_secs(1) {
             last = Instant::now();
+            let _guard = changing();
             if !store.wanted(target) {
                 return Ok(false);
             }
@@ -517,8 +583,8 @@ fn install(store: &Store, version: Version) -> Result<(), HostError> {
             installed_at: now_ms(),
         },
     )?;
-    store.remove(DOWNLOAD);
-    store.remove(PROGRESS);
+    store.remove(DOWNLOAD)?;
+    store.remove(PROGRESS)?;
     Ok(())
 }
 

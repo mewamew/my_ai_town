@@ -65,16 +65,27 @@ function remember() {
 /** 首页经管理服务读写模型配置 */
 function homeTransport(): ModelTransport & { load(): Promise<ModelConfig> } {
   let config: ModelConfig | null = null
+  async function load() {
+    config = await api<ModelConfig>('/models')
+    return config
+  }
   return {
     config: () => config,
-    async load() {
-      config = await api<ModelConfig>('/models')
-      return config
-    },
+    load,
     test: (provider, model, key) =>
       api('/models/test', { provider, model, ...(key ? { api_key: key } : {}) }),
     async save(command) {
-      config = await api<ModelConfig>('/models', command)
+      const previous = config && {
+        active: config.active,
+        providers: config.providers.map(providerRow),
+      }
+      try {
+        config = await api<ModelConfig>('/models', { ...command, previous })
+      } catch (error) {
+        // 进游戏后可能在小镇里改过同一份配置，重新打开时要用最新的地址和模型。
+        await load().catch(() => {})
+        throw error
+      }
     },
   }
 }
@@ -359,6 +370,7 @@ export function installHomeSettings(deps: { music: MusicControls }) {
     }
   }
 
+  const shortWindow = matchMedia('(max-height: 700px)')
   /** 提示卡、一行字和「设定」上的小绿点 */
   function render() {
     const config = transport.config()
@@ -371,7 +383,7 @@ export function installHomeSettings(deps: { music: MusicControls }) {
       : hasModel(config) === false
     const copy = promptCopy()
     // 下载中、出错时不收起：那是正在发生的事
-    const folded = copy.idle && later()
+    const folded = copy.idle && (shortWindow.matches || later())
     prompt.hidden = !missing || folded
     line.hidden = !missing || !folded
     if (!prompt.hidden) {
@@ -396,6 +408,7 @@ export function installHomeSettings(deps: { music: MusicControls }) {
     })
   }
   refresh()
+  shortWindow.addEventListener('change', render)
   onBuiltin(render)
   // 打开游戏时：接着下被打断的下载，开着自动更新就看有没有新版本
   void autoUpdateBuiltin()

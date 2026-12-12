@@ -993,7 +993,8 @@ export class HdScene {
   }
 
   /** 下一帧画（不等节拍）：镜头要开始挪了之类 */
-  requestDraw() {
+  requestDraw(force = false) {
+    if (force) this.lastDraw = -Infinity
     this.request()
   }
 

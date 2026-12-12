@@ -34,11 +34,13 @@ export class PropPositions {
   ) {}
 
   update(props: PropView[]) {
+    // 新一帧能直接定位、或命中了缓存时，旧请求的结果也不能盖过它。
+    const request = ++this.request
     if (this.spatial) {
       const metre = this.spatial.svg_units_per_metre
       const base = this.spatial.props.map((p) => ({
         id: p.id,
-        name: props.find((v) => v.id === p.id)?.name ?? p.id,
+        name: p.id,
         place_name: '',
         space: OUTDOOR_SPACE,
         x: p.position[0] * metre,
@@ -47,8 +49,8 @@ export class PropPositions {
       this.apply(this.marks(base, props), props)
       return
     }
-    const known = (p: PropView) =>
-      p.on_map === false || this.runtime(p) || this.atlas.props.some((m) => m.id === p.id)
+    const original = new Set(this.atlas.props.map((m) => m.id))
+    const known = (p: PropView) => p.on_map === false || this.runtime(p) || original.has(p.id)
     if (!this.persistence || props.every(known)) {
       this.apply(this.marks(this.atlas.props, props), props)
       return
@@ -60,7 +62,6 @@ export class PropPositions {
       this.apply(this.marks(this.assigned, props), props)
       return
     }
-    const request = ++this.request
     void api<{ positions: Mark[] }>(`/${encodeURIComponent(this.persistence.townId)}/positions`, {
       map_hash: this.persistence.mapHash,
       instances: props.map((p) => ({ id: p.id, locale: p.locale })),
@@ -93,13 +94,14 @@ export class PropPositions {
 
   /** 在 base 上换成运行期位置，去掉不在地图上的道具，定下名字和外观 */
   private marks(base: Mark[], props: PropView[]): Mark[] {
-    const positions = [...base]
+    const positions = new Map(base.map((m) => [m.id, m]))
+    const instances = new Map(props.map((p) => [p.id, p]))
     for (const p of props) {
       const xy = this.runtime(p)
       if (!xy) continue
-      const i = positions.findIndex((m) => m.id === p.id)
-      if (i >= 0) positions.splice(i, 1)
-      positions.push({
+      // 和原先的绘制顺序一致，运行期定位的道具画在后面。
+      positions.delete(p.id)
+      positions.set(p.id, {
         id: p.id,
         name: p.name,
         place_name: '',
@@ -109,8 +111,8 @@ export class PropPositions {
       })
     }
     const marks: Mark[] = []
-    for (const m of positions) {
-      const p = props.find((v) => v.id === m.id)
+    for (const m of positions.values()) {
+      const p = instances.get(m.id)
       if (!p || p.on_map === false) continue
       const configured = this.appearanceFor(p.id, p.definition ?? '')
       marks.push({

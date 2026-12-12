@@ -134,9 +134,10 @@ impl Settings {
     pub(crate) fn load(app: &Application) -> Result<Self, HostError> {
         let preferences_path = app.preferences_path();
         let preferences = config::load_preferences(&preferences_path)?;
+        let (providers, credentials) = models::load(&app.providers_path, &app.credentials_path)?;
         Ok(Self {
-            providers: config::load_providers(&app.providers_path)?,
-            credentials: config::load_credentials(&app.credentials_path)?,
+            providers,
+            credentials,
             providers_path: app.providers_path.clone(),
             credentials_path: app.credentials_path.clone(),
             builtin: builtin::configure(app),
@@ -147,10 +148,10 @@ impl Settings {
         })
     }
 
-    /// 首页「设定」不经过世界进程直接改文件：回读和保存前先从磁盘重读
+    /// 首页「设定」不经过世界进程直接改文件，回读时以两份文件的最新状态为准。
     fn reload(&mut self) -> Result<(), HostError> {
-        self.providers = config::load_providers(&self.providers_path)?;
-        self.credentials = config::load_credentials(&self.credentials_path)?;
+        (self.providers, self.credentials) =
+            models::load(&self.providers_path, &self.credentials_path)?;
         Ok(())
     }
 
@@ -159,7 +160,13 @@ impl Settings {
         new: config::ProvidersFile,
         keys: Vec<ProviderKeyMsg>,
     ) -> Result<(), HostError> {
-        self.credentials = models::save(&self.providers_path, &self.credentials_path, &new, keys)?;
+        self.credentials = models::save_edit(
+            &self.providers_path,
+            &self.credentials_path,
+            &self.providers,
+            &new,
+            keys,
+        )?;
         self.providers = new;
         Ok(())
     }
@@ -428,11 +435,7 @@ impl Runtime {
             return Outcome::reply(config_saved(request_id, Err(error), ""));
         }
         let file = config::ProvidersFile { active, providers };
-        match self
-            .settings
-            .reload()
-            .and_then(|()| self.settings.save_models(file, keys))
-        {
+        match self.settings.save_models(file, keys) {
             Ok(()) => {
                 self.driver
                     .set_target(&self.settings.providers, &self.settings.credentials);

@@ -320,7 +320,37 @@ export function collapseShortJunctionLinks(graph) {
     )
       collapsedEdges.set(pair, candidate)
   }
-  return { nodes: [...collapsedNodes.values()], edges: [...collapsedEdges.values()] }
+  const edges = [...collapsedEdges.values()]
+  const moved = new Map()
+  for (const edge of edges)
+    for (const id of [edge.from_node, edge.to_node]) {
+      if (groups.get(id).length < 2) continue
+      if (!moved.has(id)) moved.set(id, [])
+      moved.get(id).push(edge)
+    }
+  for (const [id, roads] of moved) untangleJunction(id, roads)
+  return { nodes: [...collapsedNodes.values()], edges }
+}
+
+// 路口移到合并后的中心时，第一段可能横穿另一条路留在旧位置的折点。
+// 从新路口直连到交点之后，保留其余走向。每次至少去掉一个折点，不动正常的路口。
+function untangleJunction(id, roads) {
+  const lines = roads.map((e) => (e.from_node === id ? e.polyline : e.polyline.reverse()))
+  const pending = [...lines]
+  while (pending.length) {
+    const line = pending.pop()
+    for (const other of lines) {
+      if (line === other) continue
+      for (let i = other.length - 1; i >= 2; i--) {
+        const hit = intersection(line[0], line[1], other[i - 1], other[i])
+        if (!hit || dist(hit.point, line[0]) < 0.01) continue
+        other.splice(1, i - 1)
+        pending.push(other)
+        break
+      }
+    }
+  }
+  for (const edge of roads) if (edge.to_node === id) edge.polyline.reverse()
 }
 
 // A street is grown for capacity first. Remove its unused ends once all doors

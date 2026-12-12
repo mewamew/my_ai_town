@@ -3,6 +3,7 @@ package com.aitown.app;
 import android.content.Context;
 import android.content.pm.PackageInfo;
 import android.content.res.AssetManager;
+import android.os.SystemClock;
 import android.util.Log;
 
 import org.json.JSONObject;
@@ -17,6 +18,8 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.security.SecureRandom;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 本机小镇服务：应用自带的页面与数据第一次运行时解到私有目录，再启动 Rust 管理服务
@@ -31,7 +34,7 @@ final class TownRuntime {
     private static TownRuntime instance;
 
     private final Context context;
-    private Process manager;
+    private volatile Process manager;
     private int port;
     private String secret;
 
@@ -51,18 +54,24 @@ final class TownRuntime {
     }
 
     /** 管理服务还在跑：切到后台久了可能被系统回收 */
-    synchronized boolean alive() {
-        return manager != null && manager.isAlive();
+    boolean alive() {
+        Process current = manager;
+        return current != null && current.isAlive();
     }
 
-    /** 关闭 stdin，管理服务让世界保存后自行退出。 */
+    /** 后台关闭 stdin，等管理服务保存并释放目录，避免立刻重开时与它争用存档。 */
     synchronized void stop() {
         if (manager == null) return;
-        try {
-            manager.getOutputStream().close();
-        } catch (IOException ignored) {
-        }
+        Process previous = manager;
         manager = null;
+        try {
+            previous.getOutputStream().close();
+            if (!previous.waitFor(20, TimeUnit.SECONDS)) Log.w(TAG, "manager still saving");
+        } catch (IOException e) {
+            Log.w(TAG, "manager input close failed", e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private void launch() throws Exception {
@@ -76,9 +85,7 @@ final class TownRuntime {
             Log.e(TAG, "builtin model unavailable", e);
         }
         String libs = context.getApplicationInfo().nativeLibraryDir;
-        File ready = new File(context.getCacheDir(), "manager-ready.json");
-        //noinspection ResultOfMethodCallIgnored
-        ready.delete();
+        File ready = new File(context.getCacheDir(), "manager-" + UUID.randomUUID() + ".json");
         secret = randomHex();
         ProcessBuilder builder = new ProcessBuilder(
                 libs + "/libtownmanager.so",
@@ -94,23 +101,24 @@ final class TownRuntime {
         builder.environment().put("HOME", home.getAbsolutePath());
         builder.redirectErrorStream(true);
         builder.redirectOutput(ProcessBuilder.Redirect.appendTo(new File(home, "manager.log")));
-        manager = builder.start();
-        long deadline = System.currentTimeMillis() + 20000;
-        while (System.currentTimeMillis() < deadline) {
-            if (!manager.isAlive()) throw new IOException("小镇服务启动失败（" + manager.exitValue() + "）");
-            if (ready.isFile()) {
-                try {
+        Process child = builder.start();
+        try {
+            long deadline = SystemClock.elapsedRealtime() + 20000;
+            while (SystemClock.elapsedRealtime() < deadline) {
+                if (!child.isAlive()) throw new IOException("小镇服务启动失败（" + child.exitValue() + "）");
+                if (ready.isFile()) {
                     JSONObject info = new JSONObject(readText(ready));
                     port = info.getInt("port");
+                    manager = child;
                     return;
-                } catch (Exception partial) {
-                    // 就绪文件是原子写入的；读到半份说明还没写完，下一轮再读
                 }
+                Thread.sleep(60);
             }
-            Thread.sleep(60);
+            throw new IOException("小镇服务启动超时");
+        } finally {
+            if (manager != child) child.destroy();
+            if (ready.exists() && !ready.delete()) Log.w(TAG, "ready file cleanup failed");
         }
-        manager.destroy();
-        throw new IOException("小镇服务启动超时");
     }
 
     /**
@@ -186,7 +194,7 @@ final class TownRuntime {
     }
 
     private static void deleteTree(File file) {
-        File[] children = file.listFiles();
+        File[] children = Files.isSymbolicLink(file.toPath()) ? null : file.listFiles();
         if (children != null) for (File c : children) deleteTree(c);
         //noinspection ResultOfMethodCallIgnored
         file.delete();

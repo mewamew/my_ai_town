@@ -386,8 +386,8 @@ export class TownMap {
     return [p[0], p[1] - this.watchRise() * Math.abs(m.a)]
   }
   /** 下一帧就画（不等节拍）：镜头要开始挪了之类 */
-  requestFrame() {
-    this.hd?.requestDraw()
+  requestFrame(force = false) {
+    this.hd?.requestDraw(force)
   }
   private readonly scene: ReturnType<typeof buildStaticMap>
   private readonly sourceAtlas: Atlas

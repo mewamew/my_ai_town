@@ -1,5 +1,7 @@
 /* 重演拍素材时的干净画面：地图铺满，按钮、面板、提示都藏掉；名字和头顶气泡另有开关。 */
 body.replay-clean #hud-left,
+body.replay-clean [data-music-control],
+body.replay-clean .mobile-dock,
 body.replay-clean #open-menu,
 body.replay-clean #info-panel,
 body.replay-clean #info-resizer,

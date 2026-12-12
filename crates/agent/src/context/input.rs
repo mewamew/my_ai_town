@@ -1,6 +1,7 @@
 //! 模型输入的有界视图。原文属于本人会话，分页读取不会再次执行产生它的工具。
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 /// 单份工具结果的 JSON 字节上限；不是模型 token 数。
@@ -24,6 +25,10 @@ impl InputState {
     pub fn source(&mut self, value: &Value) -> u64 {
         let mut value = value.clone();
         super::clean::clean(&mut value);
+        self.store_cleaned(value)
+    }
+
+    fn store_cleaned(&mut self, value: Value) -> u64 {
         // 常见的长地图/人设/工具返回保持同一引用，避免每轮改变稳定前缀。
         if let Some((id, _)) = self.sources.iter().find(|(_, old)| **old == value) {
             return *id;
@@ -38,11 +43,12 @@ impl InputState {
     pub fn bound(&mut self, value: Value, bytes: usize) -> Value {
         let mut cleaned = value.clone();
         super::clean::clean(&mut cleaned);
-        if cleaned.to_string().len() <= bytes {
+        let text = cleaned.to_string();
+        if text.len() <= bytes {
             return value;
         }
-        let source = self.source(&cleaned);
-        let text = cleaned.to_string();
+        // 版本指纹在清理时已经换成「是否改过」。保存与预览相同的内容，不再清理一遍。
+        let source = self.store_cleaned(cleaned);
         let mut preview = String::new();
         // JSON 再次序列化会转义，按最终对象长度校验。
         let mut result =
@@ -74,8 +80,8 @@ impl InputState {
             .ok_or("来源中不存在这个 JSON pointer")?;
         let text = value
             .as_str()
-            .map(str::to_owned)
-            .unwrap_or_else(|| value.to_string());
+            .map(Cow::Borrowed)
+            .unwrap_or_else(|| Cow::Owned(value.to_string()));
         let total = text.chars().count();
         if query.offset > total {
             return Err("来源读取 offset 超出原文长度".into());

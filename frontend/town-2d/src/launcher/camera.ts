@@ -31,6 +31,7 @@ export function createStageCamera(stage: HTMLElement) {
   let camera: DirectorCamera | undefined
   /** 到位时的机位；漂是围着它左右挪 */
   let base: CameraShot | undefined
+  let beforeEnter: CameraShot | undefined
   let push:
     | {
         from: number
@@ -87,6 +88,8 @@ export function createStageCamera(stage: HTMLElement) {
   }
   function halt() {
     clearTimeout(timer)
+    push?.done?.()
+    push = undefined
     if (!camera || !running) return
     running = false
     camera.onFrame(null)
@@ -97,7 +100,6 @@ export function createStageCamera(stage: HTMLElement) {
     halt()
     if (!camera || stageCalm()) return
     base = camera.shot()
-    push = undefined
     run()
   }
   /** 玩家动了地图：马上停，松手几秒后接着漂 */
@@ -126,6 +128,7 @@ export function createStageCamera(stage: HTMLElement) {
     /** 换上这张地图。fresh 是刚建好第一次露面：从远处推近；不然从它现在的位置接着漂 */
     show(map: GameMap, fresh: boolean) {
       halt()
+      beforeEnter = undefined
       camera = map.director
       if (!camera || stageCalm()) return
       base = camera.shot()
@@ -136,7 +139,7 @@ export function createStageCamera(stage: HTMLElement) {
     drop(map: GameMap) {
       if (map.director !== camera) return
       halt()
-      camera = base = undefined
+      camera = base = beforeEnter = undefined
     },
     /** 别处要挪镜头（界面盖住的边变了）：停下让它挪，挪完从新位置接着漂 */
     around(move: () => void) {
@@ -153,17 +156,29 @@ export function createStageCamera(stage: HTMLElement) {
     enter(): Promise<void> {
       halt()
       if (!camera || stageCalm()) return Promise.resolve()
-      base = camera.shot()
+      base = beforeEnter = camera.shot()
       return new Promise((resolve) => {
-        push = { from: 1, to: ENTER_TO, ms: ENTER_MS, ease: easeInOut, done: resolve }
+        // WebGL 丢失上下文等情况可能让镜头收不到下一帧，进镇不能一直等。
+        timer = setTimeout(halt, ENTER_MS * 2)
+        push = {
+          from: 1,
+          to: ENTER_TO,
+          ms: ENTER_MS,
+          ease: easeInOut,
+          done: () => {
+            clearTimeout(timer)
+            resolve()
+          },
+        }
         run()
       })
     },
     /** 进镇没成：退回推近之前的位置接着漂 */
     back() {
+      if (!camera || !beforeEnter) return
       halt()
-      if (!camera || !base || stageCalm()) return
-      camera.setShot({ ...base, width: push ? base.width : base.width / ENTER_TO })
+      camera.setShot(beforeEnter)
+      beforeEnter = undefined
       drift()
     },
   }

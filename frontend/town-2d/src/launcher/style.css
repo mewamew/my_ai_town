@@ -12,6 +12,8 @@ body:has(.map-launcher) {
   --edge: 14px;
   position: fixed;
   inset: 0;
+  display: grid;
+  grid-template: minmax(0, 1fr) auto / minmax(0, 1fr);
   color: var(--text);
   font-family: var(--font-ui);
   font-size: 14px;
@@ -152,13 +154,19 @@ body:has(.map-launcher) {
 }
 /* 品牌下面：还没连模型的提示卡、第一次来的说明 */
 .launcher-notes {
+  --notes-top: calc(max(var(--edge), env(safe-area-inset-top)) + 72px);
   position: absolute;
-  top: calc(max(var(--edge), env(safe-area-inset-top)) + 72px);
+  grid-row: 1 / 2;
+  top: var(--notes-top);
   left: max(var(--edge), env(safe-area-inset-left));
   z-index: 6;
   display: grid;
   gap: 10px;
   width: min(340px, calc(100% - var(--edge) * 2));
+  max-height: calc(100% - var(--notes-top));
+  overflow-y: auto;
+  scrollbar-width: thin;
+  border-radius: var(--r-m);
 }
 .launcher-notes .model-prompt {
   margin: 0;
@@ -201,10 +209,8 @@ body:has(.map-launcher) {
 
 /* ---------- 下面：镇名一组，再下面一排明信片 ---------- */
 .launcher-bottom {
-  position: absolute;
-  right: 0;
-  bottom: 0;
-  left: 0;
+  position: relative;
+  grid-row: 2;
   z-index: 6;
   display: flex;
   flex-direction: column;
@@ -846,16 +852,21 @@ body:has(.map-launcher) {
   .launcher-corner .hud-button:has(.pixel-icon) > :not(.pixel-icon) {
     display: none;
   }
-  /* 音乐关着：图标淡下去（字藏了，靠它看出开关） */
-  #launcher-music-toggle[aria-pressed='false'] .pixel-icon {
-    opacity: 0.35;
+  /* 播放器里已有开关。窄屏只留一个音符，给下面的连接提示让出位置。 */
+  .launcher-corner:has(.music-entry) #launcher-music-toggle,
+  .launcher-corner .music-entry-title {
+    display: none;
+  }
+  .launcher-corner .music-entry[data-placement='home'] {
+    position: static;
+    width: 46px;
+    height: 46px;
+    padding: 0;
+    justify-content: center;
+    border-radius: 11px;
   }
   .launcher-notes {
-    top: calc(max(var(--edge), env(safe-area-inset-top)) + 56px);
-  }
-  /* 提示卡在的时候先不出说明，两张叠起来会压到镇名 */
-  .launcher-notes:has(.model-prompt:not([hidden])) .launcher-intro {
-    display: none;
+    --notes-top: calc(max(var(--edge), env(safe-area-inset-top)) + 56px);
   }
   .launcher-shade {
     background:
@@ -1004,6 +1015,77 @@ body:has(.map-launcher) {
   .launcher-strip .create-town-button {
     width: 84px;
     height: 117px;
+  }
+}
+/* 放不下两张卡时优先显示连接提示。 */
+@media (max-width: 719px), (max-height: 760px) {
+  .launcher-notes:has(.model-prompt:not([hidden])) .launcher-intro {
+    display: none;
+  }
+}
+@media (max-height: 700px) {
+  .launcher-notes:has(.model-line:not([hidden])) .launcher-intro {
+    display: none;
+  }
+}
+/* 手机横放或窗口很矮：左边进镇，右边选地图，顶部留给设定和连接提示。 */
+@media (min-width: 550px) and (max-height: 580px) {
+  .launcher-bottom {
+    display: grid;
+    grid-template-columns: minmax(320px, 42%) minmax(0, 1fr);
+    align-items: end;
+    gap: 0;
+    padding-bottom: max(var(--edge), env(safe-area-inset-bottom));
+  }
+  .launcher-lockup {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+    padding: 0 0 0 max(var(--edge), env(safe-area-inset-left));
+  }
+  .launcher-lockup > * {
+    margin: 0;
+    max-width: 100%;
+  }
+  #selected-map-name {
+    overflow: hidden;
+    font-size: 26px;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  #selected-map-description {
+    margin: 0;
+    font-size: 13px;
+    line-height: 19px;
+  }
+  .launcher-residents,
+  #town-clock-name {
+    display: none;
+  }
+  .launcher-actions {
+    flex-wrap: wrap;
+  }
+  .launcher-status {
+    order: -1;
+    flex-basis: 100%;
+    max-width: none;
+    margin: 0;
+  }
+  .launcher-strip {
+    padding-bottom: 4px;
+  }
+  .create-town-slot {
+    position: static;
+  }
+}
+/* 时钟、继续玩和更多操作同排时，时间比天气图标优先。 */
+@media (max-width: 370px), (min-width: 550px) and (max-height: 580px) {
+  .launcher-actions:has(.town-actions:not([hidden])) .clock-weather {
+    display: none;
+  }
+  .launcher-actions:has(.town-actions:not([hidden])) .enter-game {
+    gap: 6px;
+    padding: 0 8px;
   }
 }
 @media (prefers-reduced-motion: reduce) {

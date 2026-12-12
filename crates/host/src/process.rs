@@ -76,10 +76,15 @@ pub fn install_shutdown_handler() -> io::Result<()> {
     Ok(())
 }
 
-/// 独占一个锁文件，别的进程和本进程的其他线程（各自打开的句柄）都要等它放开。wait 为假时，
-/// 别人占着就马上报错。
+/// 在固定路径上取得独占锁。只关闭句柄来解锁，不删除锁文件，否则并发启动时可能锁住不同的文件。
+pub fn exclusive_lock(path: &std::path::Path, wait: bool) -> io::Result<File> {
+    let file = crate::persistence::private_file(path, false)?;
+    lock_file(&file, wait)?;
+    Ok(file)
+}
+
 #[cfg(unix)]
-pub(crate) fn lock_file(file: &File, wait: bool) -> io::Result<()> {
+fn lock_file(file: &File, wait: bool) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     let operation = if wait {
         libc::LOCK_EX
@@ -105,7 +110,7 @@ pub fn install_shutdown_handler() -> io::Result<()> {
 }
 
 #[cfg(windows)]
-pub(crate) fn lock_file(file: &File, wait: bool) -> io::Result<()> {
+fn lock_file(file: &File, wait: bool) -> io::Result<()> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,

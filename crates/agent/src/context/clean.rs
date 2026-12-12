@@ -94,9 +94,7 @@ pub(crate) fn clean(value: &mut Value) {
 }
 
 fn clean_object(map: &mut Map<String, Value>) {
-    let keys: Vec<String> = map.keys().cloned().collect();
-    for key in keys {
-        let value = map.get_mut(&key).expect("键来自同一张表");
+    map.retain(|key, value| {
         match key.as_str() {
             k if TIME_KEYS.contains(&k) && value.is_number() => {
                 *value = json!(kernel::clock_string(value.as_f64().unwrap_or(0.0)));
@@ -120,10 +118,8 @@ fn clean_object(map: &mut Map<String, Value>) {
             Value::Object(fields) => fields.is_empty() && EMPTY_NOISE.contains(&key.as_str()),
             _ => false,
         };
-        if empty {
-            map.remove(&key);
-        }
-    }
+        !empty
+    });
 }
 
 /// 小数最多两位；整数值写成整数。整数原样。

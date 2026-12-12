@@ -150,6 +150,48 @@ fn a_reel_cut_off_by_a_crash_is_sealed_when_the_world_opens_again() {
     assert_eq!(sealed["ended_at"], header["ended_at"]);
 }
 
+#[test]
+fn recovery_keeps_damaged_reels_and_their_maps() {
+    let town = Town::empty();
+    let root = town.dir.join("recordings");
+    for id in ["middle", "duplicate", "split", "gap", "other"] {
+        town.write(
+            &format!("recordings/{id}/header.json"),
+            json!({
+                "format":host::recording::FORMAT, "id":id, "world_id":"world",
+                "map_hash":"shared", "started_at":10, "segments":1
+            }),
+        );
+    }
+    let plain = root.join("middle/000.jsonl");
+    let damaged = b"{\"t\":1,\"k\":{}}\n{bad}\n{\"t\":3,\"d\":{}}\n";
+    fs::write(&plain, damaged).unwrap();
+    let duplicate = root.join("duplicate/000.jsonl");
+    let intact = b"{\"t\":4,\"k\":{}}\n";
+    fs::write(&duplicate, intact).unwrap();
+    fs::write(root.join("duplicate/000.jsonl.gz"), b"bad").unwrap();
+    let split = root.join("split/000.jsonl");
+    let partial = b"{\"t\":1,\"k\":{}}\n{\"t\":2";
+    fs::write(&split, partial).unwrap();
+    fs::write(root.join("split/001.jsonl"), intact).unwrap();
+    fs::write(root.join("gap/000.jsonl"), intact).unwrap();
+    fs::write(root.join("gap/002.jsonl"), intact).unwrap();
+    host::recording::seal_unfinished(&town.dir);
+    assert_eq!(fs::read(plain).unwrap(), damaged);
+    assert_eq!(fs::read(duplicate).unwrap(), intact);
+    assert_eq!(fs::read(split).unwrap(), partial);
+    assert!(read_json(&root.join("gap/header.json"))["ended_at"].is_null());
+    // 其余卷的说明暂时读不出时，删除一卷不能把共用的地图也删掉。
+    fs::create_dir(root.join("maps")).unwrap();
+    let map = root.join("maps/shared.json.gz");
+    fs::write(&map, b"saved map").unwrap();
+    for id in ["middle", "duplicate", "split", "gap"] {
+        fs::write(root.join(id).join("header.json"), b"{").unwrap();
+    }
+    host::recording::delete(&town.dir, "other").unwrap();
+    assert!(map.exists());
+}
+
 /// 这一卷的每一行（段文件压没压都认）。
 fn reel_lines(reel: &Path) -> Vec<Value> {
     let mut lines = Vec::new();

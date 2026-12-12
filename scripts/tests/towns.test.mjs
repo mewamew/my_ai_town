@@ -299,6 +299,9 @@ test('only one town runs at a time: entering another town closes the open one, t
       (msg) => msg.type === 'world_settings_saved'
     )
     assert.equal(saved.ok, true)
+    // 已被删除的目标不能关掉当前世界。
+    await assert.rejects(api('/missing-town/open', {}), /不存在/)
+    assert.equal((await settings(first)).worldview, '换走之前写下的世界观')
     await api(`/${town.id}/open`, {})
     // 只看这两个小镇（别的内置小镇一直没开）
     const running = async () =>
@@ -311,6 +314,10 @@ test('only one town runs at a time: entering another town closes the open one, t
     // 被挤掉的页面断线后自动重开：不抢回来（不然两个页面来回互挤），告诉它是另一个页面进了别的小镇
     await assert.rejects(api('/default-town/open', { automatic: true }), /另一个页面打开了/)
     assert.deepEqual(await running(), { 'default-town': false, [town.id]: true })
+    // 又换了一次，最早那个页面很晚才重连，也不能把第三个世界挤掉。
+    const third = await api('/spring-valley/open', {})
+    await assert.rejects(api('/default-town/open', { automatic: true }), /另一个页面打开了/)
+    assert.equal((await settings(third)).world_id, third.worldId)
     // 换回默认小镇：刚才那个被关掉，默认小镇从存档里接着来
     const back = await api('/default-town/open', {})
     assert.deepEqual(await running(), { 'default-town': true, [town.id]: false })
@@ -569,6 +576,31 @@ test('home settings save a key only into the data root config, read back only it
     // 首页只能加和改：少带一个服务商就拒绝，免得用着它的村民找不到模型
     await assert.rejects(api('/models', { active: null, providers: kept, keys: [] }), /不能删除/)
     assert.ok((await api('/models')).providers.some((p) => p.id === added.id))
+    // 保存新地址和新密钥时，第二个文件写不成，不能拿新地址配旧密钥。
+    const blocker = path.join(config, 'credentials.json.tmp')
+    const original = await fs.readFile(path.join(config, 'providers.json'), 'utf8')
+    await fs.mkdir(blocker)
+    await assert.rejects(
+      api('/models', {
+        active: null,
+        providers: [...kept, { ...added, base_url: 'http://127.0.0.1:8/v1' }],
+        keys: [{ provider: added.id, api_key: 'changed' }],
+      })
+    )
+    assert.equal(await fs.readFile(path.join(config, 'providers.json'), 'utf8'), original)
+    await assert.rejects(fs.stat(path.join(config, 'providers.json.tmp')), { code: 'ENOENT' })
+    assert.deepEqual(await api('/models'), read)
+    // 另一页改掉同一服务的地址后，旧页面保存默认模型也不能把地址换回去。
+    const moved = await api('/models', {
+      previous: read,
+      active: read.active,
+      providers: [...kept, { ...added, base_url: 'http://127.0.0.1:8/v1' }],
+    })
+    await assert.rejects(
+      api('/models', { previous: read, active: null, providers: read.providers }),
+      /其他页面/
+    )
+    assert.deepEqual(await api('/models'), moved)
   } finally {
     await m?.stop()
     await fs.rm(root, { recursive: true, force: true })
@@ -628,6 +660,23 @@ test('model settings saved at the same moment from the home page and an open tow
         ids.map((_, i) => key(i))
       )
     }
+    // 世界打开后，首页又加了一个服务商。旧列表回写时不能把它当成主动删除。
+    const previous = (await api('/models')).providers
+    const added = { id: 'later', name: '后来添加', base_url: 'http://127.0.0.1:9/v1' }
+    await api('/models', { active: null, providers: [...previous, added], keys: [] })
+    const stale = await worldQuery(
+      town.endpoint,
+      {
+        type: 'set_model_config',
+        request_id: 'stale',
+        active: null,
+        providers: previous,
+        keys: [],
+      },
+      (msg) => msg.type === 'config_saved' && msg.request_id === 'stale'
+    )
+    assert.equal(stale.ok, false)
+    assert.ok((await api('/models')).providers.some((p) => p.id === added.id))
   } finally {
     await m?.stop()
     await fs.rm(root, { recursive: true, force: true })

@@ -208,13 +208,6 @@
   display: inline;
   font-size: 10px;
 }
-[data-layout='compact'] .music-entry[data-placement='home'] {
-  top: 70px;
-  right: 12px;
-  width: 150px;
-  height: 36px;
-  padding: 0 8px;
-}
 [data-layout='compact'] .music-player {
   inset: auto 0 0;
   width: 100%;

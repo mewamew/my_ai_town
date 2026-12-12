@@ -67,19 +67,20 @@ export async function loadDocument(townId: string, hash?: string): Promise<MapDo
 export function dataFromDocument(document: MapDocument) {
   const atlas = structuredClone(document.layout),
     topology = document.topology
-  const marks = atlas.props.map((p) => ({ ...p }))
+  const marks = atlas.props
+  const appearances = new Map(marks.map((p) => [p.id, p.appearance]))
+  const props = new Map(topology.props.map((p) => [p.id, p]))
+  const locales = new Map(topology.locales.map((l) => [l.id, l]))
   const appearanceFor = (id: string, definition: string) => {
     const configured =
-      marks.find((p) => p.id === id)?.appearance ??
-      savedAppearance(definition) ??
-      styleAppearance(definition)
+      appearances.get(id) ?? savedAppearance(definition) ?? styleAppearance(definition)
     return configured ? validateAppearance(configured) : defaultAppearance
   }
   const decorate = () => {
     atlas.props = marks.map((mark) => {
-      const prop = topology.props.find((p) => p.id === mark.id)
+      const prop = props.get(mark.id)
       if (!prop) throw new Error(`道具标记 ${mark.id} 没有对应世界实例`)
-      const place = topology.locales.find((l) => l.id === prop.locale)
+      const place = locales.get(prop.locale)
       return {
         ...mark,
         name: prop.name ?? mark.name ?? mark.id,

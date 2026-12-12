@@ -1,6 +1,6 @@
 //! 按需启动的世界进程：一个小镇一个 host。
 use crate::error::ApiError;
-use crate::storage::{read_json, Storage};
+use crate::storage::{read_json, Storage, TownMap};
 use crate::ws;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -100,20 +100,27 @@ impl Hosts {
     /// 打开小镇：已在运行就核对身份后直接返回，否则启动 host 并等它写就绪文件。
     /// 调用方把各次打开排成一个接一个（App::opening），正在启动的小镇不在 running 里，
     /// 并排着启动的话这里的名额检查拦不住；同一小镇的开关也由调用方串行，跑满时由调用方先腾出位置。
-    pub fn open(&self, storage: &Storage, id: &str) -> Result<Value, ApiError> {
-        let map = storage.map(id)?;
+    pub fn open(&self, storage: &Storage, id: &str, map: &TownMap) -> Result<Value, ApiError> {
         let existing = self.is_running(id).then(|| self.endpoint(id)).flatten();
         if let Some(endpoint) = existing {
             let lease = crate::token();
-            if let Some(record) = self.running.lock().unwrap().get_mut(id) {
-                if record.closing.is_some() {
-                    return Err(ApiError::bad("世界仍在保存关闭，请稍后重试关闭"));
-                }
-                record.used = Instant::now();
-                record.lease = lease.clone();
+            if self
+                .running
+                .lock()
+                .unwrap()
+                .get(id)
+                .is_some_and(|r| r.closing.is_some())
+            {
+                return Err(ApiError::bad("世界仍在保存关闭，请稍后重试关闭"));
             }
             verify(&endpoint, id, &map.hash)?;
-            return info(storage, id, &map.document, &map.hash, &endpoint, &lease);
+            let opened = info(storage, id, &map.document, &map.hash, &endpoint, &lease)?;
+            // 刷新失败时旧页面仍持有有效凭证，可以正常保存关闭。
+            if let Some(record) = self.running.lock().unwrap().get_mut(id) {
+                record.used = Instant::now();
+                record.lease = lease;
+            }
+            return Ok(opened);
         }
         if self.full() {
             return Err(ApiError::bad(format!(

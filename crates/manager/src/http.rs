@@ -34,7 +34,13 @@ impl Request {
 pub struct Response {
     pub status: u16,
     pub headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
+    pub body: Body,
+}
+
+pub enum Body {
+    Bytes(Vec<u8>),
+    /// 文件已经定位到要返回的片段，HEAD 请求只需长度。
+    File(std::fs::File, u64),
 }
 
 impl Response {
@@ -48,7 +54,7 @@ impl Response {
                 ),
                 ("Cache-Control".into(), "no-store".into()),
             ],
-            body: value.to_string().into_bytes(),
+            body: Body::Bytes(value.to_string().into_bytes()),
         }
     }
 
@@ -63,7 +69,7 @@ impl Response {
                 ),
                 ("Cache-Control".into(), "no-store".into()),
             ],
-            body,
+            body: Body::Bytes(body),
         }
     }
 
@@ -78,7 +84,7 @@ impl Response {
         Self {
             status: 302,
             headers,
-            body: Vec::new(),
+            body: Body::Bytes(Vec::new()),
         }
     }
 }
@@ -88,17 +94,20 @@ pub fn read_request(stream: &mut TcpStream) -> io::Result<Option<Request>> {
     let mut buffer = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
     let head_end = loop {
-        if let Some(end) = find(&buffer, b"\r\n\r\n") {
-            break end;
-        }
-        if buffer.len() > MAX_HEAD {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "请求头过大"));
-        }
         let n = stream.read(&mut chunk)?;
         if n == 0 {
             return Ok(None);
         }
+        let start = buffer.len().saturating_sub(3);
         buffer.extend_from_slice(&chunk[..n]);
+        if let Some(end) = find(&buffer[start..], b"\r\n\r\n") {
+            if start + end <= MAX_HEAD {
+                break start + end;
+            }
+        }
+        if buffer.len() > MAX_HEAD + 3 {
+            return Err(io::Error::new(io::ErrorKind::FileTooLarge, "请求头过大"));
+        }
     };
     let head = String::from_utf8_lossy(&buffer[..head_end]).into_owned();
     let mut lines = head.split("\r\n");
@@ -111,16 +120,21 @@ pub fn read_request(stream: &mut TcpStream) -> io::Result<Option<Request>> {
         .collect();
     let length: usize = headers
         .get("content-length")
-        .and_then(|v| v.parse().ok())
+        .map(|v| v.parse())
+        .transpose()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "请求长度无效"))?
         .unwrap_or(0);
     if length > MAX_BODY {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "请求过大"));
+        return Err(io::Error::new(io::ErrorKind::FileTooLarge, "请求过大"));
     }
     let mut body = buffer[head_end + 4..].to_vec();
     while body.len() < length {
         let n = stream.read(&mut chunk)?;
         if n == 0 {
-            break;
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "请求内容不完整",
+            ));
         }
         body.extend_from_slice(&chunk[..n]);
     }
@@ -156,14 +170,23 @@ pub fn write_response(
         reason(response.status)
     );
     head.push_str("X-Content-Type-Options: nosniff\r\nConnection: close\r\n");
-    head.push_str(&format!("Content-Length: {}\r\n", response.body.len()));
+    let len = match &response.body {
+        Body::Bytes(bytes) => bytes.len() as u64,
+        Body::File(_, len) => *len,
+    };
+    head.push_str(&format!("Content-Length: {len}\r\n"));
     for (name, value) in &response.headers {
         head.push_str(&format!("{name}: {value}\r\n"));
     }
     head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;
     if !head_only {
-        stream.write_all(&response.body)?;
+        match &response.body {
+            Body::Bytes(bytes) => stream.write_all(bytes)?,
+            Body::File(file, len) => {
+                io::copy(&mut file.take(*len), stream)?;
+            }
+        }
     }
     stream.flush()
 }

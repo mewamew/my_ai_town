@@ -15,12 +15,16 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    ops::Bound::{Excluded, Unbounded},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 const OBJECTS_DIR: &str = ".objects";
 type Files = BTreeMap<String, FileVersion>;
 pub(super) type Residents = BTreeMap<String, Files>;
+/// 暂存进度、写盘线程与上次成功的投影共享不可变清单，写入时只复制有变动的村民。
+pub(super) type Projection = BTreeMap<String, Arc<Files>>;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct FileVersion {
@@ -83,7 +87,7 @@ fn json<T: Serialize>(value: &T) -> Result<String, HostError> {
 }
 /// 按行解析；出错时带上文件相对路径。
 fn lines<T: serde::de::DeserializeOwned>(path: &str, bytes: &[u8]) -> Result<Vec<T>, HostError> {
-    String::from_utf8(bytes.to_vec())
+    std::str::from_utf8(bytes)
         .map_err(|e| HostError::Save(format!("记忆文件 {path} 不是 UTF-8：{e}")))?
         .lines()
         .filter(|l| !l.is_empty())
@@ -125,7 +129,7 @@ fn root_for(save: &Path) -> PathBuf {
 struct Staged {
     /// 会话编号：换了会话就从头暂存
     session: u64,
-    files: Files,
+    files: Arc<Files>,
     /// 各笔记页已暂存的版本
     pages: BTreeMap<String, u64>,
     /// 笔记旧版本暂存了几条
@@ -156,7 +160,7 @@ fn last_key<T>(map: &BTreeMap<u64, T>) -> u64 {
 /// 一次暂存的结果：新的清单、盘上还没有的文件版本，和提交成功后要记下的进度。
 pub(super) struct Stage {
     /// 全部文件的清单：可读目录和旧版本的清理照它来
-    pub manifest: Residents,
+    pub manifest: Projection,
     /// 写进 world.json 的那部分清单：不含条目记在流水里的文件
     pub listed: Residents,
     pub objects: Vec<(String, Vec<u8>)>,
@@ -181,10 +185,10 @@ impl ResidentStore {
     /// 否则旧会话的记忆会在读档时混进新会话。
     pub(super) fn diverged(&self, state: Option<&RuntimeState>) -> bool {
         self.staged.iter().any(|(actor, staged)| {
-            staged.memory > 0
-                && !state
-                    .and_then(|state| state.sessions.get(actor))
-                    .is_some_and(|s| staged.continues(s))
+            !state
+                .and_then(|state| state.sessions.get(actor))
+                .is_some_and(|s| staged.continues(s))
+                && (staged.memory > 0 || staged.files.keys().any(|path| settled(path)))
         })
     }
 
@@ -231,7 +235,7 @@ impl ResidentStore {
                         version: version.clone(),
                     });
                 }
-                next.files.insert(path, version);
+                Arc::make_mut(&mut next.files).insert(path, version);
             };
             for (path, text) in agent::notebook::overview(s) {
                 put(&mut next, path, text);
@@ -253,12 +257,12 @@ impl ResidentStore {
                 put(&mut next, state_path, json(page)?);
             }
             next.history = s.notebook.history.len();
-            for (id, messages) in s.archives().range(next.archives + 1..) {
+            for (id, messages) in s.archives().range((Excluded(next.archives), Unbounded)) {
                 let (path, text) = agent::notebook::archive_document(*id, messages);
                 put(&mut next, path, text);
             }
             next.archives = last_key(s.archives());
-            for (id, value) in s.input.sources.range(next.sources + 1..) {
+            for (id, value) in s.input.sources.range((Excluded(next.sources), Unbounded)) {
                 put(
                     &mut next,
                     format!(".state/context/S{id:06}.json"),
@@ -266,9 +270,11 @@ impl ResidentStore {
                 );
             }
             next.sources = last_key(&s.input.sources);
-            for record in &s.memory.records {
-                if record.revision > next.memory {
-                    journal.push(Line::Memory { actor, record });
+            if s.memory.revision > next.memory {
+                for record in &s.memory.records {
+                    if record.revision > next.memory {
+                        journal.push(Line::Memory { actor, record });
+                    }
                 }
             }
             next.memory = s.memory.revision;
@@ -383,7 +389,7 @@ impl ResidentStore {
             .map(|(actor, s)| {
                 let staged = Staged {
                     session: s.id,
-                    files: recorded.get(actor).cloned().unwrap_or_default(),
+                    files: Arc::new(recorded.get(actor).cloned().unwrap_or_default()),
                     memory: s.memory.revision,
                     ..Staged::default()
                 };
@@ -419,7 +425,7 @@ impl ResidentStore {
 /// 记忆目录里落到文件上的那一半：读写不可变版本、对齐可读目录。
 pub(super) struct ResidentFiles {
     root: PathBuf,
-    published: Option<Residents>,
+    published: Option<Projection>,
 }
 
 impl ResidentFiles {
@@ -516,10 +522,12 @@ impl ResidentFiles {
     }
 
     /// 仅在 world.json 已提交后投影可读目录。断电留下旧投影时，下次恢复按清单重建。
-    pub(super) fn publish(&mut self, manifest: &Residents) -> Result<(), HostError> {
+    pub(super) fn publish(&mut self, manifest: &Projection) -> Result<(), HostError> {
         if self.published.as_ref() == Some(manifest) {
             return Ok(());
         }
+        // 投影只做了一半就失败时，原来的缓存也已失效。重试须重新核对磁盘。
+        let previous = self.published.take();
         if manifest.is_empty() && !self.root.exists() {
             return Ok(());
         }
@@ -531,28 +539,25 @@ impl ResidentFiles {
             folders.insert(name.clone());
             let root = self.root.join(&name);
             directory(&root)?;
-            let unchanged = self.published.as_ref().and_then(|m| m.get(actor)) == Some(files);
-            for (path, version) in files {
-                keep.insert(version.hash.clone());
-                if unchanged {
+            let old = previous.as_ref().and_then(|m| m.get(actor));
+            keep.extend(files.values().map(|v| v.hash.as_str()));
+            if old == Some(files) {
+                continue;
+            }
+            for (path, version) in files.iter() {
+                if old.and_then(|f| f.get(path)) == Some(version) {
                     continue;
                 }
                 let dest = parent_dirs(&root, path)?;
-                let cached = self
-                    .published
-                    .as_ref()
-                    .and_then(|m| m.get(actor))
-                    .and_then(|f| f.get(path))
-                    == Some(version);
-                let same = cached
-                    || fs::read(&dest)
-                        .is_ok_and(|b| b.len() as u64 == version.bytes && hash(&b) == version.hash);
+                let same = fs::read(&dest)
+                    .is_ok_and(|b| b.len() as u64 == version.bytes && hash(&b) == version.hash);
                 if !same {
                     atomic_write(&dest, &self.read(version)?)?;
                 }
             }
-            if !unchanged {
-                clean_projection(&root, &root, &files.keys().cloned().collect())?;
+            // 正常追加不删除旧文件。初次读档、清单缩减或上次投影失败才需遍历目录。
+            if old.is_none_or(|old| old.keys().any(|path| !files.contains_key(path))) {
+                clean_projection(&root, &root, files)?;
             }
         }
         for entry in list_dir(&self.root)? {
@@ -563,7 +568,7 @@ impl ResidentFiles {
         }
         for entry in list_dir(&self.root.join(OBJECTS_DIR))? {
             let key = entry.file_name().to_string_lossy().to_string();
-            if !keep.contains(&key) {
+            if !keep.contains(key.as_str()) {
                 remove_managed(&entry.path())?;
             }
         }
@@ -590,7 +595,7 @@ pub(super) fn remove_managed(path: &Path) -> Result<(), HostError> {
     }
     .map_err(|e| HostError::Save(format!("删除 {} 失败：{e}", path.display())))
 }
-fn clean_projection(root: &Path, dir: &Path, keep: &BTreeSet<String>) -> Result<(), HostError> {
+fn clean_projection(root: &Path, dir: &Path, keep: &Files) -> Result<(), HostError> {
     for entry in list_dir(dir)? {
         let path = entry.path();
         let meta = fs::symlink_metadata(&path)
@@ -611,7 +616,7 @@ fn clean_projection(root: &Path, dir: &Path, keep: &BTreeSet<String>) -> Result<
                 .map(|part| part.to_string_lossy())
                 .collect::<Vec<_>>()
                 .join("/");
-            if !keep.contains(&key) {
+            if !keep.contains_key(&key) {
                 remove_managed(&path)?;
             }
         }

@@ -52,6 +52,70 @@ pub fn save(
     store(providers_path, credentials_path, file, keys)
 }
 
+/// 比较上次读取、盘上现值和本次提交。允许并发修改显示名或分别补密钥，
+/// 但旧表不能把另一处改过的地址、模型或默认选择改回去，也不能误删后来新增的服务。
+fn check_edit(
+    previous: &config::ProvidersFile,
+    existing: &config::ProvidersFile,
+    next: &config::ProvidersFile,
+) -> Result<(), HostError> {
+    fn targets(file: &config::ProvidersFile) -> std::collections::BTreeMap<&str, (&str, &str)> {
+        file.providers
+            .iter()
+            .filter(|p| p.id != builtin::PROVIDER)
+            .map(|p| (p.id.as_str(), (p.base_url.as_str(), p.model.as_str())))
+            .collect()
+    }
+    let current = targets(existing);
+    let old = targets(previous);
+    let submitted = targets(next);
+    let changed = old.keys().chain(current.keys()).any(|id| {
+        let value = current.get(id);
+        value != old.get(id) && value != submitted.get(id)
+    });
+    if changed || (existing.active != previous.active && existing.active != next.active) {
+        return Err(HostError::Rejected(
+            "其他页面改过模型服务，请重新打开设定后再保存".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn save_edit(
+    providers_path: &str,
+    credentials_path: &str,
+    previous: &config::ProvidersFile,
+    file: &config::ProvidersFile,
+    keys: Vec<ProviderKeyMsg>,
+) -> Result<config::Credentials, HostError> {
+    let _lock = lock(providers_path)?;
+    let existing = config::load_providers(providers_path)?;
+    check_edit(previous, &existing, file)?;
+    store(providers_path, credentials_path, file, keys)
+}
+
+/// 同时读两份文件，不能在两次换名之间读到新地址配旧密钥。尚未保存过的只读安装目录不建锁文件。
+pub fn load(
+    providers_path: &str,
+    credentials_path: &str,
+) -> Result<(config::ProvidersFile, config::Credentials), HostError> {
+    let read = || {
+        Ok((
+            config::load_providers(providers_path)?,
+            config::load_credentials(credentials_path)?,
+        ))
+    };
+    let lock_path = format!("{providers_path}.lock");
+    if !Path::new(&lock_path).exists() {
+        let result = read()?;
+        if !Path::new(&lock_path).exists() {
+            return Ok(result);
+        }
+    }
+    let _lock = lock(providers_path)?;
+    read()
+}
+
 /// 等到别处存完再占住这对文件，返回的句柄关掉就放开；跨进程有效。读、改、写不锁的话，
 /// 两次保存交错时会同时写同一个临时文件把配置写坏，只带改动项的密钥也会被后存的盖掉。
 /// 拿着锁时不能再调 save，同一个线程再锁一次会一直等下去。
@@ -62,8 +126,7 @@ fn lock(providers_path: &str) -> Result<File, HostError> {
         Some(dir) if !dir.as_os_str().is_empty() => std::fs::create_dir_all(dir),
         _ => Ok(()),
     }
-    .and_then(|()| crate::persistence::private_file(path, false))
-    .and_then(|file| crate::process::lock_file(&file, true).map(|()| file));
+    .and_then(|()| crate::process::exclusive_lock(path, true));
     locked.map_err(|e| HostError::Io(format!("锁定模型配置 {} 失败：{e}", path.display())))
 }
 
@@ -74,9 +137,10 @@ fn store(
     file: &config::ProvidersFile,
     keys: Vec<ProviderKeyMsg>,
 ) -> Result<config::Credentials, HostError> {
-    config::save_providers(providers_path, file)?;
     let mut credentials = config::load_credentials(credentials_path)?;
-    if !keys.is_empty() {
+    if keys.is_empty() {
+        config::save_providers(providers_path, file)?;
+    } else {
         for key in keys {
             if key.api_key.is_empty() {
                 credentials.remove(&key.provider);
@@ -84,7 +148,7 @@ fn store(
                 credentials.insert(key.provider, key.api_key);
             }
         }
-        config::save_credentials(credentials_path, &credentials)?;
+        config::save_with_credentials(providers_path, file, credentials_path, &credentials)?;
     }
     Ok(credentials)
 }
@@ -132,6 +196,7 @@ pub fn test(
 
 #[derive(Deserialize)]
 struct SaveRequest {
+    previous: Option<config::ProvidersFile>,
     active: Option<ActiveModelChoice>,
     providers: Vec<ProviderConfigMsg>,
     #[serde(default)]
@@ -152,8 +217,7 @@ fn parse<T: serde::de::DeserializeOwned>(body: &Value) -> Result<T, HostError> {
 
 /// { active, providers }，密钥只有掩码。
 pub fn read(app: &Application) -> Result<Value, HostError> {
-    let file = config::load_providers(&app.providers_path)?;
-    let credentials = config::load_credentials(&app.credentials_path)?;
+    let (file, credentials) = load(&app.providers_path, &app.credentials_path)?;
     let with_builtin = builtin::supported(app);
     Ok(json!({ "active": file.active, "providers": views(&file, &credentials, with_builtin) }))
 }
@@ -172,13 +236,11 @@ pub fn write(app: &Application, body: &Value) -> Result<Value, HostError> {
         return Err(HostError::Rejected("模型服务缺少编号或地址".into()));
     }
     // 查有没有少带服务商和写入要在同一把锁里：查完之后小镇里刚添的服务商，也得算在里面
-    let guard = lock(&app.providers_path)?;
+    let _guard = lock(&app.providers_path)?;
     let existing = config::load_providers(&app.providers_path)?;
-    if let Some(gone) = existing
-        .providers
-        .iter()
-        .find(|old| !request.providers.iter().any(|p| p.id == old.id))
-    {
+    if let Some(gone) = existing.providers.iter().find(|old| {
+        old.id != builtin::PROVIDER && !request.providers.iter().any(|p| p.id == old.id)
+    }) {
         return Err(HostError::Rejected(format!(
             "这里不能删除模型服务「{}」，请进入小镇后在设定里删除",
             gone.name
@@ -188,14 +250,18 @@ pub fn write(app: &Application, body: &Value) -> Result<Value, HostError> {
         active: request.active,
         providers: request.providers,
     };
-    store(
+    if let Some(previous) = &request.previous {
+        check_edit(previous, &existing, &file)?;
+    }
+    let credentials = store(
         &app.providers_path,
         &app.credentials_path,
         &file,
         request.keys,
     )?;
-    drop(guard);
-    read(app)
+    Ok(
+        json!({ "active": file.active, "providers": views(&file, &credentials, builtin::supported(app)) }),
+    )
 }
 
 /// 连通测试：{ provider, ok, message, latency_ms }。

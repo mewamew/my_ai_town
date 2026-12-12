@@ -224,7 +224,11 @@ const launcherMusic = createMusicController(
   { first: 'title-overture' }
 )
 launcherMusic.setChoice(titleChoice(MUSIC_TRACKS))
-const musicPlayer = createMusicPlayer(launcherMusic, { host: launcher, placement: 'home' })
+const musicPlayer = createMusicPlayer(launcherMusic, {
+  host: launcher,
+  compactHost: query<HTMLElement>(document, '.launcher-corner'),
+  placement: 'home',
+})
 window.addEventListener(
   'pagehide',
   () => {
@@ -280,7 +284,11 @@ function dropPreview(key: string) {
 /** 正露在外面的那张预览 */
 const shownPreview = () => [...previews.values()].find((preview) => !preview.host.hidden)
 function showPreview(key: string) {
-  for (const [id, preview] of previews) preview.host.hidden = id !== key
+  for (const [id, preview] of previews) {
+    // 隐藏的场景不再出帧。下一张还没建好时点进镇，不能等上一张的镜头。
+    if (id !== key && !preview.host.hidden) stageCamera.drop(preview.map)
+    preview.host.hidden = id !== key
+  }
   const preview = previews.get(key)
   if (preview) {
     previews.delete(key)
@@ -519,6 +527,7 @@ async function select(map: MapEntry) {
     finishPreview(map, true)
   } catch (error) {
     if (current === request) {
+      dropPendingPreview()
       $('preview-state').textContent = errorText(error)
       retry.hidden = false
     }
@@ -681,7 +690,7 @@ function leaveForGame() {
     if (!plate.hidden) plans.push([plate, 14, 14])
     // 没玩过的镇没有时钟牌，游戏里会有：开始钮落在它右边大概的位置
     plans.push([enter, plate.hidden ? 187 : 14 + plate.offsetWidth + 8, 14, 58])
-    if (!residents.hidden) plans.push([residents, 14, 82])
+    if (residents.offsetWidth) plans.push([residents, 14, 82])
     // 先都量好再动：谁先离开原位都会挤动别人。原位留一个同样大的空当，旁边的东西不跳
     const boxes = plans.map(([el]) => el.getBoundingClientRect())
     plans.forEach(([el, left, top, width], i) => {
@@ -817,10 +826,10 @@ async function syncRunning() {
   if (document.hidden || closing || deleting) return
   const current = ++runningRequest
   try {
-    const latest = await listMaps()
+    const { running } = await api<{ running: string[] }>('/running')
     if (current !== runningRequest || closing || deleting) return
-    for (const map of maps)
-      map.running = latest.find((town) => town.id === map.id)?.running ?? false
+    const ids = new Set(running)
+    for (const map of maps) map.running = ids.has(map.id)
     updateActions()
   } catch {
     if (current === runningRequest) {

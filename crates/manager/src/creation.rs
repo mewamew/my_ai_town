@@ -36,7 +36,7 @@ pub(crate) fn load_app(config: &Path) -> Result<Application, ApiError> {
 
 /// 设定中心选的小镇工具模型，连同服务商的显示名。
 fn active_model(app: &Application) -> Result<(host::llm::LlmTarget, String), ApiError> {
-    let providers = host::config::load_providers(&app.providers_path)?;
+    let (providers, credentials) = host::models::load(&app.providers_path, &app.credentials_path)?;
     let active = providers
         .active
         .as_ref()
@@ -47,7 +47,6 @@ fn active_model(app: &Application) -> Result<(host::llm::LlmTarget, String), Api
         .find(|p| p.id == active.provider)
         .map(|p| p.name.clone())
         .ok_or_else(|| ApiError::bad("服务商不存在"))?;
-    let credentials = host::config::load_credentials(&app.credentials_path)?;
     let target = host::llm::LlmTarget::active(&providers, &credentials)
         .ok_or_else(|| ApiError::bad("服务商不存在"))?;
     Ok((target, name))

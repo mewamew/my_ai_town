@@ -51,7 +51,8 @@ final class TownRuntime {
             return
         }
         let (process, ready, secret) = launched
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            defer { try? FileManager.default.removeItem(at: ready) }
             let result = Result { try Self.waitReady(process, ready) }.map { port -> URL in
                 var parts = URLComponents()
                 parts.scheme = "http"
@@ -96,8 +97,7 @@ final class TownRuntime {
         }
         let log = try FileHandle(forWritingTo: logURL)
         log.seekToEndOfFile()
-        let ready = files.temporaryDirectory.appendingPathComponent("ai-town-manager-ready.json")
-        try? files.removeItem(at: ready)
+        let ready = files.temporaryDirectory.appendingPathComponent("ai-town-manager-\(UUID().uuidString).json")
         let secret = Self.randomHex()
         guard let bin = Bundle.main.executableURL?.deletingLastPathComponent(),
             let resources = Bundle.main.resourceURL

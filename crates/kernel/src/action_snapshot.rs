@@ -1,17 +1,21 @@
 //! 动作账本和队列一起验证，拒绝恢复缺组、重复编号或无法对应原动作的状态。
 use crate::error::{KernelError, Result};
 use crate::{
-    action_state::{ActionBinding, ActionState, GROUP_LIMIT},
+    action_state::{ActionBinding, GROUP_LIMIT},
     actor::Actor,
 };
 use protocol::{ActionGroup, ActionStatus, GroupStatus};
-use std::collections::BTreeSet;
 
 pub(crate) fn validate(actor: &Actor, now: f64) -> Result<()> {
     // 先确认事件按编号递增：后面按编号二分查找回执的事件。
     validate_events(actor, now)?;
     let state = &actor.actions;
-    let mut pending = validate_bindings(actor)?;
+    // 回执按完成顺序追加。只查编号集合会漏掉对调的两项，到下一次读档才发现回执对不上。
+    let mut pending = actor
+        .current
+        .action
+        .iter()
+        .chain(actor.plan.iter().filter_map(|q| q.binding()));
     let mut running = 0;
     for (id, group) in &state.groups {
         validate_group(id, group, actor, now)?;
@@ -23,8 +27,14 @@ pub(crate) fn validate(actor: &Actor, now: f64) -> Result<()> {
                         .results
                         .iter()
                         .all(|r| r.status == ActionStatus::Succeeded)
-                    && (group.results.len()..group.actions.len())
-                        .all(|i| pending.remove(&ActionBinding::id_for(id, i))),
+                    && (state.agent_controlled || actor.is_avatar())
+                    && (group.results.len()..group.actions.len()).all(|i| {
+                        pending.next().is_some_and(|binding| {
+                            binding.group_id == *id
+                                && binding.action_id == ActionBinding::id_for(id, i)
+                                && binding.draft == group.actions[i]
+                        })
+                    }),
                 KernelError::snapshot("存档未完成动作组与执行队列不一致")
             );
         } else {
@@ -40,44 +50,10 @@ pub(crate) fn validate(actor: &Actor, now: f64) -> Result<()> {
         }
     }
     ensure!(
-        running <= 1 && pending.is_empty(),
+        running <= 1 && pending.next().is_none(),
         KernelError::snapshot("同一村民存在多组并行身体动作")
     );
     Ok(())
-}
-
-/// 当前活动和队列里的每个动作都要对应所属动作组里同一位置的原草案；返回未完成的动作编号。
-fn validate_bindings(actor: &Actor) -> Result<BTreeSet<String>> {
-    let state: &ActionState = &actor.actions;
-    let mut pending = BTreeSet::new();
-    let bindings = actor
-        .current
-        .action
-        .iter()
-        .chain(actor.plan.iter().filter_map(|q| q.binding()));
-    for binding in bindings {
-        let group = state
-            .groups
-            .get(&binding.group_id)
-            .ok_or_else(|| KernelError::snapshot("存档动作缺少所属动作组"))?;
-        let matching_draft = group
-            .actions
-            .iter()
-            .enumerate()
-            .find(|(i, _)| binding.action_id == ActionBinding::id_for(&group.id, *i))
-            .is_some_and(|(_, d)| *d == binding.draft);
-        ensure!(
-            group.status == GroupStatus::Running
-                && (state.agent_controlled || actor.is_avatar())
-                && matching_draft,
-            KernelError::snapshot("存档活动编号、参数或执行状态不一致")
-        );
-        ensure!(
-            pending.insert(binding.action_id.clone()),
-            KernelError::snapshot("存档队列里动作编号重复")
-        );
-    }
-    Ok(pending)
 }
 
 fn validate_group(id: &str, group: &ActionGroup, actor: &Actor, now: f64) -> Result<()> {

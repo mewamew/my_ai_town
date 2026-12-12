@@ -1,10 +1,9 @@
 //! 长期记录与原始世界事件分开保存。只有自己的事件能成为记忆来源。
 use crate::{event, tools::limits};
-use kernel::World;
+use kernel::{world::Actor, World};
 use protocol::{ActionResult, ActionStatus, FactKind, WorldFact};
 pub use protocol::{EvidenceSource, MemoryKind, MemoryStatus};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 mod index;
 pub use index::MemoryIndex;
@@ -34,9 +33,6 @@ pub struct MemoryRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub readable: Option<protocol::ReadableFact>,
 }
-
-/// 事件编号到事件的索引，整理一批回执时只建一次。
-type Journal<'a> = BTreeMap<u64, &'a WorldFact>;
 
 impl MemoryRecord {
     /// 阅读不按字数判断；短公告也可能直接改变下一步决定。
@@ -91,7 +87,7 @@ impl MemoryRecord {
         }
     }
     /// 对某个对象最近一次动作结果的认识；失败结果受保护，直到同一动作成功。
-    fn recognition(actor: &str, result: &ActionResult, key: String, journal: &Journal) -> Self {
+    fn recognition(actor: &Actor, result: &ActionResult, key: String) -> Self {
         let text = match &result.reason {
             Some(reason) => format!(
                 "最近一次尝试「{}」未完成：{reason}。这是当时的结果，不代表条件永远不变。",
@@ -103,8 +99,8 @@ impl MemoryRecord {
                 result.changes.join("；")
             ),
         };
-        let events = || result.event_ids.iter().filter_map(|id| journal.get(id));
-        let mut objects: Vec<String> = events().flat_map(|e| e.objects.clone()).collect();
+        let events = || result.event_ids.iter().filter_map(|id| event(actor, *id));
+        let mut objects: Vec<String> = events().flat_map(|e| e.objects.iter().cloned()).collect();
         objects.sort();
         objects.dedup();
         Self {
@@ -114,7 +110,7 @@ impl MemoryRecord {
             text,
             protected: result.status != ActionStatus::Succeeded,
             readable: events().find_map(|e| e.readable.clone()),
-            ..Self::blank(actor, MemoryKind::Recognition, key)
+            ..Self::blank(&actor.id, MemoryKind::Recognition, key)
         }
     }
     /// 失败后的候选经验：再做同一动作前先检查条件。
@@ -196,8 +192,10 @@ impl MemoryStore {
     /// 只处理新增动作回执；目标阶段结束、休息或日终调用，无新事件时不重复改写。
     pub fn consolidate(&mut self, world: &World, actor: &str) {
         self.ingest(world, actor);
+        if self.consolidated_cursor == self.ingested_cursor {
+            return;
+        }
         let Some(a) = world.actor(actor) else { return };
-        let journal: Journal = a.journal.events.iter().map(|e| (e.event_id, e)).collect();
         let mut results: Vec<_> = a
             .actions
             .groups
@@ -211,17 +209,17 @@ impl MemoryStore {
             let reading = result
                 .event_ids
                 .iter()
-                .any(|id| journal.get(id).is_some_and(|e| e.readable.is_some()));
+                .any(|id| event(a, *id).is_some_and(|e| e.readable.is_some()));
             if result.status == ActionStatus::Cancelled || reading {
                 continue;
             }
-            self.note_result(actor, result, &journal);
+            self.note_result(a, result);
         }
         self.consolidated_cursor = self.ingested_cursor;
     }
 
     /// 一条动作回执：更新「最近一次结果」的认识，失败时另记候选经验。
-    fn note_result(&mut self, actor: &str, result: &ActionResult, journal: &Journal) {
+    fn note_result(&mut self, actor: &Actor, result: &ActionResult) {
         let object = result.prop_id.as_deref().unwrap_or(&result.verb);
         let key = format!("last_result:{object}:{}", result.verb);
         let replaces = self.retire(|r| {
@@ -235,7 +233,7 @@ impl MemoryStore {
                     && m.key.starts_with(&failure_prefix)
             });
         }
-        let mut record = MemoryRecord::recognition(actor, result, key, journal);
+        let mut record = MemoryRecord::recognition(actor, result, key);
         record.replaces = replaces;
         self.push(record);
         if result.status != ActionStatus::Failed {
@@ -258,7 +256,7 @@ impl MemoryStore {
             self.revision += 1;
             old.revision = self.revision;
         } else {
-            self.push(MemoryRecord::experience(actor, result, key, reason));
+            self.push(MemoryRecord::experience(&actor.id, result, key, reason));
         }
     }
 

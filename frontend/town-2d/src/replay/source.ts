@@ -27,7 +27,9 @@ export type ReplaySource = ReturnType<typeof createReplaySource>
 
 /** segments：一卷里要重演的那几段原文（已解压），按先后排；每段开头都有完整名册 */
 export function createReplaySource(segments: string[], events: Events) {
-  const lines: Line[] = segments.flatMap((text) => parseSegment(text) as Line[])
+  const lines: Line[] = segments.flatMap(
+    (text, i) => parseSegment(text, i === segments.length - 1) as Line[]
+  )
   if (!lines.some((l) => l.k)) throw Error('录像里没有完整的名册，放不了')
   let rosters = createRosterState()
   let roster: ServerMsg | null = null

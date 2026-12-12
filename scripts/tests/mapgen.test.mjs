@@ -33,6 +33,8 @@ test('default and generated maps are valid, connected, deterministic and obey co
   const builtin = read('data/maps/2d-town/map.json')
   checkIdentity(builtin)
   gate(builtin)
+  // 合并相邻路口时，移动后的第一段曾与另一条路的第二段再次交叉。
+  gate(gen({ ...spec, seed: 823612 }).document)
   const generated = gen({
     ...spec,
     seed: 51,

@@ -58,7 +58,7 @@ fn write_json<T: Serialize>(path: &str, value: &T) -> Result<(), HostError> {
 }
 
 /// 磁盘上的文件若已损坏，拒绝覆盖，不把用户手改坏的配置悄悄换掉。
-pub fn save_providers(path: &str, f: &ProvidersFile) -> Result<(), HostError> {
+fn provider_bytes(path: &str, f: &ProvidersFile) -> Result<Vec<u8>, HostError> {
     load_providers(path)?;
     let v = serde_json::to_value(f)
         .map_err(|e| HostError::Config(format!("编码配置文件 {path} 失败：{e}")))?;
@@ -67,7 +67,29 @@ pub fn save_providers(path: &str, f: &ProvidersFile) -> Result<(), HostError> {
             "配置里出现疑似明文密钥，拒绝保存（密钥只进 credentials.json）".into(),
         ));
     }
-    write_json(path, &v)
+    serde_json::to_vec_pretty(&v)
+        .map_err(|e| HostError::Config(format!("编码配置文件 {path} 失败：{e}")))
+}
+
+pub fn save_providers(path: &str, f: &ProvidersFile) -> Result<(), HostError> {
+    atomic_write(Path::new(path), &provider_bytes(path, f)?)
+}
+
+pub(crate) fn save_with_credentials(
+    path: &str,
+    providers: &ProvidersFile,
+    credentials_path: &str,
+    credentials: &Credentials,
+) -> Result<(), HostError> {
+    let providers = provider_bytes(path, providers)?;
+    let keys = serde_json::to_vec_pretty(credentials)
+        .map_err(|e| HostError::Config(format!("编码密钥失败：{e}")))?;
+    crate::persistence::write_pair(
+        Path::new(path),
+        &providers,
+        Path::new(credentials_path),
+        &keys,
+    )
 }
 
 pub fn load_credentials(path: &str) -> Result<Credentials, HostError> {

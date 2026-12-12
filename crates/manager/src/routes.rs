@@ -1,11 +1,12 @@
 //! 接口与页面路由。
 use crate::error::ApiError;
-use crate::http::{Request, Response};
+use crate::http::{Body, Request, Response};
 use crate::positions::positions;
 use crate::storage::safe_id;
 use crate::App;
 use serde_json::{json, Value};
-use std::fs;
+use std::fs::File;
+use std::io::{Seek, SeekFrom};
 use std::path::Path;
 
 /// 会话口令放在这个 Cookie 里；应用壳先用口令打开 /__session 拿到它。
@@ -36,10 +37,16 @@ fn dispatch(app: &App, req: &Request) -> Result<Response, ApiError> {
     }
     let path = req.path.as_str();
     let get = matches!(req.method.as_str(), "GET" | "HEAD");
+    if !get && req.method != "POST" {
+        return Err(ApiError::bad("不支持的请求方式"));
+    }
     if path == "/__session" && get {
         return session(app, req);
     }
-    if let Some(rest) = path.strip_prefix("/api/towns") {
+    if let Some(rest) = path
+        .strip_prefix("/api/towns")
+        .filter(|s| s.is_empty() || s.starts_with('/'))
+    {
         if let Some(secret) = &app.options.session_secret {
             if req.cookie(SESSION_COOKIE) != Some(secret.as_str()) {
                 return Err(ApiError::new(403, "无效的应用请求"));
@@ -51,8 +58,8 @@ fn dispatch(app: &App, req: &Request) -> Result<Response, ApiError> {
         return Err(ApiError::new(404, "操作不存在"));
     }
     if path == "/data/props/core/definitions.json" {
-        let bytes = fs::read(app.storage.app.join("data/props/core/definitions.json"))?;
-        return Ok(file_response(bytes, "application/json", "no-cache"));
+        let file = File::open(app.storage.app.join("data/props/core/definitions.json"))?;
+        return file_response(file, req, "application/json", "no-cache");
     }
     static_file(app, req, path)
 }
@@ -68,7 +75,12 @@ fn session(app: &App, req: &Request) -> Result<Response, ApiError> {
     let next = req
         .query
         .get("next")
-        .filter(|n| n.starts_with('/') && !n.starts_with("//"))
+        .filter(|n| {
+            n.starts_with('/')
+                && !n.starts_with("//")
+                && !n.contains('\\')
+                && !n.chars().any(char::is_control)
+        })
         .cloned()
         .unwrap_or_else(|| "/".into());
     let cookie = format!("{SESSION_COOKIE}={secret}; Path=/; HttpOnly; SameSite=Strict");
@@ -96,6 +108,16 @@ fn api(app: &App, req: &Request, rest: &str, get: bool) -> Result<Response, ApiE
                 "pid": std::process::id(),
                 "source": app.storage.app.to_string_lossy(),
             }))
+        }
+        // 选镇页只轮询运行状态，不必每五秒重读所有存档和地图、核对摘要。
+        (true, "/running") => {
+            let running: Vec<_> = app
+                .hosts
+                .ids()
+                .into_iter()
+                .filter(|id| app.hosts.is_running(id))
+                .collect();
+            return ok(json!({ "running": running }));
         }
         (true, "") => {
             let towns: Vec<Value> = app
@@ -173,10 +195,11 @@ fn api(app: &App, req: &Request, rest: &str, get: bool) -> Result<Response, ApiE
             if app.stopping() {
                 return Err(ApiError::new(503, "应用正在退出"));
             }
-            app.refuse_displaced(id, automatic)?;
-            app.make_room(id)?;
             let _serial = app.town_lock(id);
-            ok(app.hosts.open(&app.storage, id)?)
+            // 先确认目的地图可用。旧页面里的小镇可能已经被删除，不能因此关掉当前世界。
+            let map = app.storage.map(id)?;
+            app.make_room(id, automatic)?;
+            ok(app.hosts.open(&app.storage, id, &map)?)
         }
         (false, "close") => {
             let lease = body(req)?["lease"].as_str().map(str::to_owned);
@@ -248,18 +271,6 @@ fn content_type(path: &Path) -> &'static str {
     }
 }
 
-fn file_response(body: Vec<u8>, content_type: &str, cache: &str) -> Response {
-    Response {
-        status: 200,
-        headers: vec![
-            ("Content-Type".into(), content_type.into()),
-            ("Cache-Control".into(), cache.into()),
-            ("Accept-Ranges".into(), "bytes".into()),
-        ],
-        body,
-    }
-}
-
 /// 前端构建产物：首页、游戏页与 assets/ 下的文件。音频按 Range 分段返回。
 fn static_file(app: &App, req: &Request, path: &str) -> Result<Response, ApiError> {
     let name = match path {
@@ -277,7 +288,7 @@ fn static_file(app: &App, req: &Request, path: &str) -> Result<Response, ApiErro
             .ok_or_else(|| ApiError::new(404, "操作不存在"))?,
     };
     let full = app.options.web.join(name);
-    let bytes = fs::read(&full).map_err(|e| match e.kind() {
+    let file = File::open(&full).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => ApiError::new(404, "页面不存在，请先构建前端"),
         _ => ApiError::from(e),
     })?;
@@ -286,39 +297,65 @@ fn static_file(app: &App, req: &Request, path: &str) -> Result<Response, ApiErro
     } else {
         IMMUTABLE
     };
-    let kind = content_type(&full);
-    if let Some(range) = req.header("range").and_then(|r| r.strip_prefix("bytes=")) {
-        return Ok(partial(bytes, kind, cache, range));
-    }
-    Ok(file_response(bytes, kind, cache))
+    file_response(file, req, content_type(&full), cache)
 }
 
-/// 单段 Range：`a-b`、`a-` 或 `-n`。
-fn partial(bytes: Vec<u8>, kind: &str, cache: &str, range: &str) -> Response {
-    let len = bytes.len();
-    let (start, end) = match range.split_once('-') {
-        Some(("", n)) => match n.parse::<usize>() {
-            Ok(n) if n > 0 => (len.saturating_sub(n), len.saturating_sub(1)),
-            _ => (len, 0),
-        },
-        Some((a, b)) => {
-            let start = a.parse::<usize>().unwrap_or(len);
-            let end = b.parse::<usize>().unwrap_or(len.saturating_sub(1));
-            (start, end.min(len.saturating_sub(1)))
-        }
-        None => (len, 0),
-    };
-    if start >= len || start > end {
-        return Response {
-            status: 416,
-            headers: vec![("Content-Range".into(), format!("bytes */{len}"))],
-            body: Vec::new(),
+fn file_response(
+    mut file: File,
+    req: &Request,
+    kind: &str,
+    cache: &str,
+) -> Result<Response, ApiError> {
+    let len = file.metadata()?.len();
+    let mut headers = vec![
+        ("Content-Type".into(), kind.into()),
+        ("Cache-Control".into(), cache.into()),
+        ("Accept-Ranges".into(), "bytes".into()),
+    ];
+    if let Some(range) = req.header("range").and_then(|r| r.strip_prefix("bytes=")) {
+        let Some((start, end)) = byte_range(len, range) else {
+            return Ok(Response {
+                status: 416,
+                headers: vec![("Content-Range".into(), format!("bytes */{len}"))],
+                body: Body::Bytes(Vec::new()),
+            });
         };
+        file.seek(SeekFrom::Start(start))?;
+        headers.push(("Content-Range".into(), format!("bytes {start}-{end}/{len}")));
+        return Ok(Response {
+            status: 206,
+            headers,
+            body: Body::File(file, end - start + 1),
+        });
     }
-    let mut response = file_response(bytes[start..=end].to_vec(), kind, cache);
-    response.status = 206;
-    response
-        .headers
-        .push(("Content-Range".into(), format!("bytes {start}-{end}/{len}")));
-    response
+    Ok(Response {
+        status: 200,
+        headers,
+        body: Body::File(file, len),
+    })
+}
+
+/// 单段 Range：`a-b`、`a-` 或 `-n`。格式不对不能按一直读到文件末尾处理。
+fn byte_range(len: u64, range: &str) -> Option<(u64, u64)> {
+    let last = len.checked_sub(1)?;
+    let (a, b) = range.split_once('-')?;
+    let number = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| s.parse::<u64>().ok())
+            .flatten()
+    };
+    let (start, end) = if a.is_empty() {
+        (len.saturating_sub(number(b)?), last)
+    } else {
+        (
+            number(a)?,
+            if b.is_empty() {
+                last
+            } else {
+                number(b)?.min(last)
+            },
+        )
+    };
+    (start <= end).then_some((start, end))
 }

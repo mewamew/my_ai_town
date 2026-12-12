@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::{Seek, SeekFrom, Write},
+    io::{self, Read as _, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 
@@ -36,6 +36,23 @@ struct Segment {
     /// 已提交的长度，和这一段内容的 SHA-256
     bytes: u64,
     hash: String,
+}
+
+impl Segment {
+    /// 未提交的尾巴可能很长，读档和迁移都只读取提交点之前的内容。
+    fn committed_bytes(&self, path: &Path) -> Result<Vec<u8>, HostError> {
+        let mut bytes = Vec::new();
+        fs::File::open(path)
+            .and_then(|file| file.take(self.bytes).read_to_end(&mut bytes))
+            .map_err(|e| HostError::Save(format!("读取流水 {} 失败：{e}", path.display())))?;
+        if bytes.len() as u64 != self.bytes {
+            return Err(HostError::Save(format!(
+                "流水 {} 比存档记的短",
+                path.display()
+            )));
+        }
+        Ok(bytes)
+    }
 }
 
 /// 流水里的一行，写的时候：借用世界和会话里的原件，不另拷一份。
@@ -228,8 +245,7 @@ impl Journal {
             if !meta.is_file() || meta.file_type().is_symlink() || meta.len() < segment.bytes {
                 return Err(broken("类型不对或比存档记的短"));
             }
-            let mut bytes = fs::read(&path).map_err(|_| broken("读不出来"))?;
-            bytes.truncate(segment.bytes as usize);
+            let bytes = segment.committed_bytes(&path)?;
             tail = Sha256::new_with_prefix(&bytes);
             if format!("{:x}", tail.clone().finalize()) != segment.hash {
                 return Err(broken("校验失败"));
@@ -282,7 +298,10 @@ impl Journal {
                 bytes: 0,
                 hash: String::new(),
             });
-            manifest.next += 1;
+            manifest.next = manifest
+                .next
+                .checked_add(1)
+                .ok_or_else(|| HostError::Save("流水卷号已用尽，原文件已保留".into()))?;
             tail = Sha256::new();
         }
         let segment = manifest.segments.last_mut().expect("刚确认有最后一卷");
@@ -309,7 +328,7 @@ impl Journal {
 
     /// 不知道上一次写到了哪一步：它可能已经用掉了下一个卷号，跳过去，另起的卷不会碰到它写的文件。
     pub(super) fn skip_segment(&mut self) {
-        self.manifest.next = self.manifest.next.max(1) + 1;
+        self.manifest.next = self.manifest.next.max(1).saturating_add(1);
     }
 }
 
@@ -326,22 +345,37 @@ pub(super) fn dir_for(save: &Path) -> PathBuf {
 /// 让流水目录和清单对上：清单里没有的卷删掉（换了新世界留下的旧卷、没提交成的整卷），
 /// 清单里的卷比记的长就截到已提交的长度（没提交成的尾巴）。
 pub(super) fn tidy(dir: &Path, manifest: &Manifest) -> Result<(), HostError> {
-    if !dir.exists() {
-        return Ok(());
+    // 空世界没有卷可供 read 核对，整理前仍要检查目录本身，不能进入链接指向的目录。
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        _ => return Err(HostError::Save(format!("流水目录无效：{}", dir.display()))),
     }
     for entry in list_dir(dir)? {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
-        let id = name
+        let Some(id) = name
             .strip_suffix(".jsonl")
-            .and_then(|n| n.parse::<u64>().ok());
-        let Some(segment) = manifest.segments.iter().find(|s| Some(s.id) == id) else {
-            remove_managed(&path)?;
+            .and_then(|n| n.parse::<u64>().ok())
+            .filter(|id| name == format!("{id:06}.jsonl"))
+        else {
             continue;
         };
         let failed =
-            |e: std::io::Error| HostError::Save(format!("整理流水 {} 失败：{e}", path.display()));
-        if entry.metadata().map_err(failed)?.len() > segment.bytes {
+            |e: io::Error| HostError::Save(format!("整理流水 {} 失败：{e}", path.display()));
+        let meta = entry.metadata().map_err(failed)?;
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            return Err(HostError::Save(format!(
+                "流水文件类型无效：{}",
+                path.display()
+            )));
+        }
+        let Ok(index) = manifest.segments.binary_search_by_key(&id, |s| s.id) else {
+            remove_managed(&path)?;
+            continue;
+        };
+        let segment = &manifest.segments[index];
+        if meta.len() > segment.bytes {
             let file = private_file(&path, false).map_err(failed)?;
             file.set_len(segment.bytes).map_err(failed)?;
             file.sync_all().map_err(failed)?;
@@ -353,11 +387,12 @@ pub(super) fn tidy(dir: &Path, manifest: &Manifest) -> Result<(), HostError> {
 /// 备份：把清单里每一卷已提交的部分拷到另一个存档旁边。
 pub(super) fn backup(save: &Path, target: &Path, manifest: &Manifest) -> Result<(), HostError> {
     let (from, to) = (dir_for(save), dir_for(target));
+    if !manifest.segments.is_empty() {
+        directory(&to)?;
+    }
     for segment in &manifest.segments {
         let name = format!("{:06}.jsonl", segment.id);
-        let mut bytes = fs::read(from.join(&name))
-            .map_err(|e| HostError::Save(format!("读取流水 {name} 失败：{e}")))?;
-        bytes.truncate(segment.bytes as usize);
+        let bytes = segment.committed_bytes(&from.join(&name))?;
         super::atomic_write(&to.join(name), &bytes)?;
     }
     Ok(())
