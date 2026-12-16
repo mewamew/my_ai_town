@@ -87,6 +87,82 @@ fn a_running_world_is_recorded_until_the_switch_is_turned_off() {
     assert!(town.save().is_file());
 }
 
+#[test]
+fn list_skips_invalid_entries_and_keeps_the_live_reel() {
+    use host::recording::FORMAT;
+
+    const MAX_SAFE: u64 = 9_007_199_254_740_991;
+    let mut town = Town::new();
+    let mut ws = town.start();
+    let root = town.save().with_file_name("recordings");
+    let header = |id: &str, start: u64, format: u32| {
+        json!({
+            "format":format, "id":id, "world_id":"world",
+            "map_hash":"shared", "started_at":start, "ended_at":start, "segments":1
+        })
+    };
+    for (id, start, format) in [
+        ("old", 10, 1),
+        ("a", 20, FORMAT),
+        ("b", 20, FORMAT),
+        ("Max-1", MAX_SAFE, FORMAT),
+        ("future", 30, FORMAT + 1),
+        ("bad_name", 30, FORMAT),
+        ("maps", 30, FORMAT),
+    ] {
+        town.write(
+            &format!("state/recordings/{id}/header.json"),
+            header(id, start, format),
+        );
+    }
+    for (id, field, value) in [
+        ("zero", "segments", 0),
+        ("too-late", "started_at", MAX_SAFE + 2),
+        ("bad-end", "ended_at", MAX_SAFE + 2),
+    ] {
+        let mut invalid = header(id, 30, FORMAT);
+        invalid[field] = json!(value);
+        town.write(&format!("state/recordings/{id}/header.json"), invalid);
+    }
+    // 冒名的说明比原卷还新，不能挤掉原卷，也不能多列一次。
+    let copy = header("old", 30, FORMAT);
+    town.write("state/recordings/copy/header.json", copy.clone());
+    fs::create_dir(root.join("missing")).unwrap();
+    fs::create_dir(root.join("broken")).unwrap();
+    fs::write(root.join("broken/header.json"), b"{").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        // 两个链接的目标都能读，卷号也和链接所在的卷目录名相符。
+        town.write("outside/header.json", header("linked-dir", 40, FORMAT));
+        symlink(town.dir.join("outside"), root.join("linked-dir")).unwrap();
+        town.write("outside/other.json", header("linked-file", 50, FORMAT));
+        fs::create_dir(root.join("linked-file")).unwrap();
+        symlink(
+            town.dir.join("outside/other.json"),
+            root.join("linked-file/header.json"),
+        )
+        .unwrap();
+    }
+
+    let list = reply(&mut ws, json!({"type":"get_recordings"}), "recordings");
+    let live = list["live"].as_str().unwrap();
+    let reels = list["reels"].as_array().unwrap();
+    let ids: Vec<_> = reels.iter().map(|r| r["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["Max-1", live, "b", "a", "old"], "{list}");
+    assert!(reels[1].get("ended_at").is_none(), "{list}");
+    assert_eq!(reels[4]["started_at"], 10);
+
+    assert_eq!(fs::read(root.join("broken/header.json")).unwrap(), b"{");
+    assert_eq!(read_json(&root.join("copy/header.json")), copy);
+    assert_eq!(fs::read_dir(root.join("missing")).unwrap().count(), 0);
+    #[cfg(unix)]
+    {
+        assert!(root.join("linked-dir").is_symlink());
+        assert!(root.join("linked-file/header.json").is_symlink());
+    }
+}
+
 /// 世界进程被强行结束（崩溃、断电、手机上在后台被系统杀掉）时，那一卷没写结束时刻，最后一段没压，
 /// 最后一行可能只写了一半。下次打开世界时补上：结束时刻按最后一行算，时间范围从名册里找回，
 /// 那一段丢掉写了一半的行再压好；列表里不再像还在录。
