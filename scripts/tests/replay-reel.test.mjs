@@ -4,7 +4,9 @@
 // 广播的世界日志一条不少。
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import zlib from 'node:zlib'
 import { root } from './support.mjs'
@@ -25,6 +27,63 @@ const canonical = (value) =>
       : v
   )
 const distinct = (list) => list.filter((item, i) => i === 0 || item !== list[i - 1])
+
+test('离线剧本跳过坏卷，按开录时刻和卷号选卷且不改原件', (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'town-replay-'))
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  const recordings = path.join(home, 'towns', 'pilot', 'recordings')
+  const script = (...args) =>
+    execFileSync(process.execPath, ['scripts/replay/script.mjs', 'pilot', ...args], {
+      cwd: root,
+      env: { ...process.env, AI_TOWN_HOME: home },
+      encoding: 'utf8',
+      stdio: 'pipe',
+    })
+  function reel(id, fields, parent = recordings) {
+    const dir = path.join(parent, id)
+    fs.mkdirSync(dir, { recursive: true })
+    const header = {
+      format: FORMAT,
+      id,
+      world_id: 'world',
+      map_hash: 'map',
+      started_at: 2000,
+      segments: 1,
+      ...fields,
+    }
+    fs.writeFileSync(path.join(dir, 'header.json'), JSON.stringify(header))
+    const event = { type: 'event', clock: 'D1 07:00', text: `来自 ${id}` }
+    fs.writeFileSync(path.join(dir, '000.jsonl'), JSON.stringify({ t: 1, m: event }) + '\n')
+    return dir
+  }
+  reel('z-old', { format: 1, started_at: 1000, ended_at: 1500 })
+  reel('a', { format: 2, ended_at: 2500 })
+  reel('a-2', { ended_at: null })
+  reel('wrong', { id: 'a' })
+  reel('incomplete', { segments: undefined })
+  fs.mkdirSync(path.join(recordings, 'missing'))
+  fs.writeFileSync(path.join(reel('broken'), 'header.json'), '{"id":')
+  // 两个链接的目标都带着匹配的卷号，只查 id 发现不了。
+  fs.symlinkSync(reel('linked', {}, home), path.join(recordings, 'linked'), 'dir')
+  const redirected = path.join(reel('redirected'), 'header.json')
+  const outside = path.join(home, 'header.json')
+  fs.renameSync(redirected, outside)
+  fs.symlinkSync(outside, redirected)
+
+  const snapshot = () =>
+    fs.readdirSync(home, { recursive: true, withFileTypes: true }).map((entry) => {
+      const file = path.join(entry.parentPath, entry.name)
+      if (entry.isSymbolicLink()) return [file, fs.readlinkSync(file)]
+      return entry.isFile() ? [file, fs.readFileSync(file)] : [file]
+    })
+  const before = snapshot()
+  const ids = Array.from(script('--reels').matchAll(/^\S+/gm), ([id]) => id)
+  assert.deepEqual(ids, ['a-2', 'a', 'z-old'])
+  assert.match(script(), /来自 a-2/)
+  assert.match(script('--reel', 'z-old'), /来自 z-old/)
+  assert.throws(() => script('--reel', 'wrong'), /wrong.*id.*不符/)
+  assert.deepEqual(snapshot(), before)
+})
 
 test('录像只容忍末尾没写完的一行，段内损坏须指出位置', () => {
   const first = '{"t":1,"k":{}}\n'
