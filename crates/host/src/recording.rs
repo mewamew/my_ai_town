@@ -356,23 +356,37 @@ impl Tape {
 
 /// 小镇目录里录下的几卷，新的在前；`live` 是正在录的那一卷，用它此刻的样子。
 pub fn list(town_dir: &Path, live: Option<ReelView>) -> Vec<ReelView> {
+    const JS_MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
     let root = town_dir.join(RECORDINGS_DIR);
-    let live_id = live.as_ref().map(|l| l.id.clone());
+    let live_id = live.as_ref().map(|l| l.id.as_str());
     let mut reels: Vec<ReelView> = fs::read_dir(&root)
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|entry| entry.file_name() != MAPS_DIR && entry.path().is_dir())
         .filter_map(|entry| {
             let dir = entry.path();
-            let header = read_header(&dir)?;
-            if live_id.as_deref() == Some(header.id.as_str()) {
+            let id = dir.file_name()?.to_str()?;
+            // 卷号与 delete 用同一规则，正在录的只取内存里的那份。
+            if id.is_empty()
+                || id == MAPS_DIR
+                || Some(id) == live_id
+                || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
                 return None;
             }
-            Some(reel_view(&header, &dir))
+            if !is_directory(&dir) || !dir.join(HEADER).symlink_metadata().ok()?.is_file() {
+                return None;
+            }
+            let header = read_header(&dir)?;
+            (header.id == id
+                && (1..=FORMAT).contains(&header.format)
+                && header.segments > 0
+                && header.started_at <= JS_MAX_SAFE_INTEGER
+                && header.ended_at.is_none_or(|end| end <= JS_MAX_SAFE_INTEGER))
+            .then(|| reel_view(&header, &dir))
         })
-        .chain(live)
         .collect();
+    reels.extend(live);
     reels.sort_by(|a, b| b.started_at.cmp(&a.started_at).then(b.id.cmp(&a.id)));
     reels
 }

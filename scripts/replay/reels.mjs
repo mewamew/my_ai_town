@@ -22,29 +22,67 @@ export function townName(town) {
   }
 }
 
+const isTimestamp = (value) => Number.isSafeInteger(value) && value >= 0
+
+/** 列卷和点名读卷共用同一份检查。字段和缺省值见 host 的 recording::Header。 */
+function readReelInfo(root, id) {
+  if (typeof id !== 'string' || id === 'maps' || !/^[a-zA-Z0-9-]+$/.test(id))
+    throw Error(`录像编号不对：${id}`)
+  const dir = path.join(root, id)
+  const file = path.join(dir, 'header.json')
+  let header
+  try {
+    if (!fs.lstatSync(dir).isDirectory() || !fs.lstatSync(file).isFile())
+      throw Error('需要普通目录和普通文件，不能是符号链接')
+    header = JSON.parse(fs.readFileSync(file, 'utf8'))
+  } catch (error) {
+    throw Error(`录像 ${id} 的 header.json 读取失败：${error.message}`, { cause: error })
+  }
+  const invalid = (field) => Error(`录像 ${id} 的 header.json 缺少 ${field} 或该字段无效`)
+  if (typeof header?.id !== 'string') throw invalid('id')
+  if (header.id !== id) throw Error(`录像 ${id} 的 header.json 中 id 与目录名不符`)
+  if (!Number.isInteger(header.format)) throw invalid('format')
+  if (!FORMATS.includes(header.format))
+    throw Error(`录像格式 ${header.format} 读不了（卷 ${id}，只认 ${FORMATS.join('、')}）`)
+  if (!isTimestamp(header.started_at)) throw invalid('started_at')
+  if (!Number.isInteger(header.segments) || header.segments < 1 || header.segments > 0xffffffff)
+    throw invalid('segments')
+  if (header.ended_at != null && !isTimestamp(header.ended_at)) throw invalid('ended_at')
+  if (header.town_id != null && typeof header.town_id !== 'string') throw invalid('town_id')
+  header = { from_clock: '', to_clock: '', ...header }
+  for (const field of ['world_id', 'map_hash', 'from_clock', 'to_clock']) {
+    if (typeof header[field] !== 'string') throw invalid(field)
+  }
+  for (const field of ['from_minutes', 'to_minutes']) {
+    if (header[field] != null && !Number.isFinite(header[field])) throw invalid(field)
+  }
+  return { id, header }
+}
+
 /** 录下的几卷，新的在前：{ id, header } */
 export function listReels(town) {
   const root = path.join(townDir(town), 'recordings')
   if (!fs.existsSync(root)) return []
-  return fs
-    .readdirSync(root)
-    .filter((id) => id !== 'maps' && fs.existsSync(path.join(root, id, 'header.json')))
-    .map((id) => ({
-      id,
-      header: JSON.parse(fs.readFileSync(path.join(root, id, 'header.json'), 'utf8')),
-    }))
-    .sort((a, b) => b.header.started_at - a.header.started_at)
+  const reels = []
+  for (const id of fs.readdirSync(root)) {
+    try {
+      reels.push(readReelInfo(root, id))
+    } catch {
+      // 只在列卷时跳过读不了的卷，点名读它时保留具体原因。
+    }
+  }
+  return reels.sort(
+    (a, b) => b.header.started_at - a.header.started_at || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0)
+  )
 }
 
 /** 读一卷：说明和每一段（原文、第一行的时刻）；reel 不给时读最新的一卷 */
 export function loadReel(town, reel) {
   const root = path.join(townDir(town), 'recordings')
-  const id = reel ?? listReels(town)[0]?.id
-  if (!id) throw Error(`小镇 ${town} 还没有录像`)
+  const info = reel == null ? listReels(town)[0] : readReelInfo(root, reel)
+  if (!info) throw Error(`小镇 ${town} 还没有录像`)
+  const { id, header } = info
   const dir = path.join(root, id)
-  const header = JSON.parse(fs.readFileSync(path.join(dir, 'header.json'), 'utf8'))
-  if (!FORMATS.includes(header.format))
-    throw Error(`录像格式 ${header.format} 读不了（只认 ${FORMATS.join('、')}）`)
   const files = segmentFiles(fs.readdirSync(dir), header.segments)
   const segments = files.flatMap((name, index) => {
     const raw = fs.readFileSync(path.join(dir, name))
